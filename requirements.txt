@@ -1,0 +1,2 @@
+# buildq 仅使用 Python 标准库（sqlite3、http.server 等），无第三方依赖。
+# 需要 Python 3.9+（开发与验证环境为 Python 3.11）。

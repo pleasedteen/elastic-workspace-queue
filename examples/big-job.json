@@ -1,0 +1,9 @@
+{
+  "name": "demo-big",
+  "spec": {
+    "stages": [
+      {"name": "compile", "workspace": 3, "grow": 2, "artifact": {"size": 2, "load": 64}, "sleep": 0.6},
+      {"name": "link",    "grow": 2,      "artifact": {"size": 2, "load": 64}, "sleep": 0.6}
+    ]
+  }
+}

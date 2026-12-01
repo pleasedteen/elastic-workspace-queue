@@ -1,0 +1,10 @@
+{
+  "name": "demo-parallel",
+  "spec": {
+    "stages": [
+      {"name": "compile",  "workspace": 2, "grow": 0, "artifact": {"size": 1, "load": 64},  "sleep": 1.2},
+      {"name": "test",     "grow": 1,      "artifact": {"size": 1, "load": 128}, "sleep": 1.2},
+      {"name": "package",  "grow": 0,      "artifact": {"size": 1, "load": 96},  "sleep": 1.0}
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 本地运行数据（README 快速开始使用 ./data）
+data/
+
+# 大构件验证脚本的临时目录（默认自动清理；--keep 时保留）
+buildq-large-*/
+buildq-large-tmp/

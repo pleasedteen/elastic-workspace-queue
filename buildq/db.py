@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS allocations (
     owner_worker  TEXT,                        -- 当前归属的进程
     owner_token   TEXT,
     owner_fencing INTEGER,
+    lease_epoch   INTEGER NOT NULL DEFAULT 0,  -- 单调递增的租约纪元（接管也不回退）
     updated_at    REAL NOT NULL
 );
 
@@ -134,6 +135,12 @@ CREATE INDEX IF NOT EXISTS idx_events_job ON events(job_id, id);
 def init_db(conn: sqlite3.Connection, workspace_quota: int) -> None:
     """建表并把可配置的工作区总额度写入 meta（已存在则保留旧值）。"""
     conn.executescript(SCHEMA)
+    # 旧库平滑迁移：allocations.lease_epoch（单调 fencing 纪元，接管也不回退）
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(allocations)")}
+    if "lease_epoch" not in cols:
+        conn.execute(
+            "ALTER TABLE allocations ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0"
+        )
     row = conn.execute("SELECT value FROM meta WHERE key='workspace_quota'").fetchone()
     if row is None:
         conn.execute(
@@ -182,9 +189,12 @@ def log_event(
 # ---------------------------------------------------------------------------
 
 def submit_job(conn: sqlite3.Connection, name: str, spec: dict[str, Any],
-               priority: int = 0) -> str:
-    """提交一个多阶段作业。spec 结构见 buildq.fixtures。"""
-    job_id = "job-%s" % uuid.uuid4().hex[:12]
+               priority: int = 0, job_id: Optional[str] = None) -> str:
+    """提交一个多阶段作业。spec 结构见 buildq.fixtures。
+
+    ``job_id`` 一般留空自动生成；测试需要跨库复现同一确定性作业时可显式指定。
+    """
+    job_id = job_id or ("job-%s" % uuid.uuid4().hex[:12])
     now = time.time()
     stages = spec["stages"]
     if not stages:
@@ -362,7 +372,8 @@ class Scheduler:
                 # 额度不足，继续看下一个候选（小阶段作业可能直接放得下 → 并行）
 
             # 所有候选都拿不到足额额度 —— 检查是否构成扩容互等死锁
-            busted = self._maybe_bust_deadlock(conn, candidates, total_quota, now)
+            busted = self._maybe_bust_deadlock(
+                conn, candidates, total_quota, now, worker_id)
             conn.commit()
             if busted:
                 return "retry"  # 状态已变化，外层重试
@@ -430,9 +441,15 @@ class Scheduler:
             fencing = active["fencing"]
             conn.execute("DELETE FROM leases WHERE stage_id=?", (active["stage_id"],))
         else:
-            fencing = int(conn.execute(
-                "SELECT COALESCE(MAX(fencing),0)+1 AS x FROM leases WHERE job_id=?",
-                (job_id,)).fetchone()["x"])
+            # 新归属（含 reaper 回收后的接管）：fencing 取作业级单调纪元 +1。
+            # 纪元存在 allocations 上，租约行被删除也不回退，因此旧持有者
+            # 复活后的迟到写入 fencing 必然小于当前纪元，产物侧也能据此拦截。
+            epoch = int(alloc["lease_epoch"] or 0) + 1
+            fencing = epoch
+            conn.execute(
+                "UPDATE allocations SET lease_epoch=? WHERE job_id=?",
+                (epoch, job_id),
+            )
         expires = now + self.lease_ttl
 
         conn.execute(
@@ -469,7 +486,8 @@ class Scheduler:
             "expires_at": expires,
         }
 
-    def _maybe_bust_deadlock(self, conn, candidates, total_quota, now) -> bool:
+    def _maybe_bust_deadlock(self, conn, candidates, total_quota, now,
+                             worker_id: str) -> bool:
         """扩容互等时让一个受害作业交还工作区。
 
         判定：所有未完成作业都在等额度，且没有任何作业能靠现有空闲额度满足，
@@ -494,15 +512,26 @@ class Scheduler:
                 blocked.append((cand, need))
         if len(blocked) != len(candidates):
             return False  # 还有作业能推进，不算死锁
+        if len(blocked) < 2:
+            # 只有一个作业在等额度时不构成“互等”：它的扩容缺口只能靠其他作业
+            # 结束/被杀死后释放的额度填补（或由其他空闲作业先领取小阶段），
+            # 回收它自己的 held 只会让它白白 reload，等待环并不存在。
+            return False
         # 所有作业互等。受害者必须是“占着额度不放”的等待者（held>0）。
         # 阶段间隙的作业持有的是存续租约（绑定刚完成的阶段），同样算健康占有者；
         # held=0 的作业没占任何东西，不可能是环的贡献者，跳过。
         victims = [cand for cand, _need in blocked if cand["held"] > 0]
         if not victims:
             return False
-        # 确定性：持有最少 → 最早提交。被交还后 held=0 立即退出受害者集合，
-        # 环被打破，其余作业得以扩容，因此不会活锁。
-        victim = sorted(victims, key=lambda c: (c["held"], c["submitted_at"]))[0]
+        # 确定性排序：持有最少 → 优先选择**不属于当前发起 worker** 的作业
+        # （让发起者自己的作业保留额度、扩容后能走 reuse）→ 最早提交。
+        # 被交还后受害者 held=0 立即退出受害者集合，环被打破，不会活锁。
+        victim = sorted(
+            victims,
+            key=lambda c: (c["held"],
+                           0 if c["owner_worker"] != worker_id else 1,
+                           c["submitted_at"]),
+        )[0]
         conn.execute(
             "UPDATE allocations SET held=0, loaded=0, owner_worker=NULL, owner_token=NULL,"
             " owner_fencing=NULL, updated_at=? WHERE job_id=?",
@@ -572,6 +601,24 @@ class Scheduler:
             except Exception:
                 conn.rollback()
                 raise
+
+    def lease_check(self, job_id: str, stage_id: str, token: str,
+                    fencing: int) -> bool:
+        """只读校验租约当前是否仍由本持有者有效持有（不续租、不改状态）。
+
+        供工作进程在做**数据库之外的副作用**（如发布产物快照）前再次确认：
+        旧进程复活后的迟到写入若已失去租约，必须在触碰已确认产物前自行中止。
+        """
+        row = self.conn.execute(
+            "SELECT l.token, l.fencing, l.expires_at, s.status AS stage_status"
+            " FROM leases l JOIN stages s ON s.id=l.stage_id"
+            " WHERE l.stage_id=? AND l.job_id=?",
+            (stage_id, job_id),
+        ).fetchone()
+        return (row is not None and row["token"] == token
+                and row["fencing"] == fencing
+                and row["stage_status"] == STAGE_RUNNING
+                and row["expires_at"] > time.time())
 
     # -- 阶段完成/失败（仅租约持有者） --------------------------------------
 

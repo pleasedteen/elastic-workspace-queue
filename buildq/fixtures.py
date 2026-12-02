@@ -70,17 +70,40 @@ def load_manifest(workspace_dir: str) -> dict[str, Any]:
 
 
 def init_workspace(workspace_dir: str, job_id: str, seq: int,
-                   need: int, input_hash: str) -> None:
-    """（重新）装载一个工作区。复用路径不会调用本函数。"""
+                   need: int, input_hash: str,
+                   chain: list[dict[str, Any]] | None = None,
+                   prev_result: dict[str, Any] | None = None) -> None:
+    """（重新）装载一个工作区。复用路径不会调用本函数。
+
+    ``chain`` 给出此前所有已确认阶段的链条（reload 时按已确认产物重建）。
+    对 seq>0，初始清单先停在“上一阶段结束时”的状态，与一路 reuse 下来的
+    工作区完全同构：``seq``/``workspace``/``input_hash`` 取上一阶段结果，
+    ``chain`` 不含当前阶段；当前阶段的推进统一由 :func:`run_stage` 完成。
+    """
     os.makedirs(workspace_dir, exist_ok=True)
-    manifest = {
-        "job_id": job_id,
-        "seq": seq,
-        "workspace": need,
-        "input_hash": input_hash,
-        "chain": [],
-    }
+    chain = list(chain or [])
+    if seq > 0 and prev_result is not None:
+        manifest = {
+            "job_id": job_id,
+            "seq": seq - 1,
+            "workspace": int(prev_result["workspace_used"]),
+            "input_hash": prev_result["input_hash"],
+            "chain": chain,
+        }
+    else:
+        manifest = {
+            "job_id": job_id,
+            "seq": seq,
+            "workspace": need,
+            "input_hash": input_hash,
+            "chain": chain,
+        }
     with open(os.path.join(workspace_dir, WORKSPACE_MARKER), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, sort_keys=True, indent=2)
+    # reuse 工作区在上一阶段结束时同时留有 workspace.json 与 manifest.json
+    # （二者内容相同）；reload 重建时也落一份相同的初始清单，保证两条路径
+    # 在本阶段运行之前的文件树逐字节一致。
+    with open(os.path.join(workspace_dir, MANIFEST_FILE), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, sort_keys=True, indent=2)
 
 
@@ -141,6 +164,12 @@ def run_stage(spec: dict[str, Any], job_id: str, seq: int,
     else:  # 复用路径下工作区可能已被前阶段改名，做个兜底
         manifest = {"job_id": job_id, "seq": seq, "workspace": workspace_used,
                     "input_hash": input_hash, "chain": []}
+    # 刷新所有“稳定状态”字段：reuse 进入下一阶段时 seq/workspace/input_hash
+    # 也必须前进到当前阶段，保证与 reload 重建出的工作区逐字节一致。
+    manifest["job_id"] = job_id
+    manifest["seq"] = seq
+    manifest["workspace"] = workspace_used
+    manifest["input_hash"] = input_hash
     manifest["chain"].append({"seq": seq, "output_hash": output_hash})
     with open(marker, "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, sort_keys=True, indent=2)

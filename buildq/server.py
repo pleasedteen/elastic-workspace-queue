@@ -153,7 +153,12 @@ def make_handler(db_path: str):
                 return
             conn = self._conn()
             try:
-                job_id = dbmod.submit_job(conn, name, spec, priority=priority)
+                # 可选 job_id：一般留空自动生成；测试需要跨库复现同一确定性
+                # 作业（比对 reuse/reload 两条路径的逐字节结果）时可显式指定。
+                forced_id = payload.get("job_id")
+                job_id = dbmod.submit_job(
+                    conn, name, spec, priority=priority,
+                    job_id=str(forced_id) if forced_id else None)
                 self._send(201, {"job_id": job_id,
                                  "progress": "/jobs/%s" % job_id})
             finally:

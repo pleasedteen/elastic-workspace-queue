@@ -69,6 +69,26 @@ def load_manifest(workspace_dir: str) -> dict[str, Any]:
         return json.load(fh)
 
 
+def combine_inputs(dep_results: list[dict[str, Any]]) -> str:
+    """把多个直接前置产物合成一个确定性的输入哈希。
+
+    * 没有前置（根阶段）→ ``"empty"``；
+    * 单个前置 → 直接使用其 ``output_hash``（与既有的顺序夹具完全一致）；
+    * 多个前置（汇合）→ 按阶段序号排序后做一次 SHA-256，因此**分支完成顺序**
+      不影响结果。
+    """
+    if not dep_results:
+        return "empty"
+    ordered = sorted(dep_results, key=lambda r: int(r["seq"]))
+    if len(ordered) == 1:
+        return ordered[0]["output_hash"]
+    blob = json.dumps(
+        [{"seq": int(r["seq"]), "output_hash": r["output_hash"]} for r in ordered],
+        sort_keys=True,
+    )
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
 def init_workspace(workspace_dir: str, job_id: str, seq: int,
                    need: int, input_hash: str) -> None:
     """（重新）装载一个工作区。复用路径不会调用本函数。"""
@@ -85,12 +105,15 @@ def init_workspace(workspace_dir: str, job_id: str, seq: int,
 
 
 def run_stage(spec: dict[str, Any], job_id: str, seq: int,
-              workspace_dir: str, prev_result: dict[str, Any] | None,
-              simulate_sleep: bool = True) -> dict[str, Any]:
+              workspace_dir: str,
+              prev_result: dict[str, Any] | list[dict[str, Any]] | None = None,
+              simulate_sleep: bool = True,
+              input_hash: str | None = None) -> dict[str, Any]:
     """执行一个夹具阶段，返回要写回队列的已确认阶段结果。
 
-    无论工作区是沿用（reuse）还是重新装载（reload/fresh），本函数只依赖稳定的
-    输入链，因此两条路径产出的 ``output_hash`` 与 ``next_need`` 完全一致。
+    ``prev_result`` 可以是单个前置结果（顺序夹具），也可以是**全部直接前置**的
+    结果列表（汇合阶段）。无论工作区是沿用（reuse）还是重新装载（reload/fresh），
+    本函数只依赖稳定的输入链，因此产出的 ``output_hash`` 与 ``next_need`` 完全一致。
     """
     sleep_s = float(spec.get("sleep", 0.0))
     if simulate_sleep and sleep_s > 0:
@@ -102,7 +125,15 @@ def run_stage(spec: dict[str, Any], job_id: str, seq: int,
     artifact_load = int(spec.get("artifact", {}).get("load", 32))
     grow = int(spec.get("grow", 0))
 
-    input_hash = prev_result["output_hash"] if prev_result else "empty"
+    if isinstance(prev_result, list):
+        dep_results = prev_result
+    elif prev_result is None:
+        dep_results = []
+    else:
+        dep_results = [prev_result]
+    deps = sorted(int(r["seq"]) for r in dep_results)
+    if input_hash is None:
+        input_hash = combine_inputs(dep_results)
     payload = _deterministic_payload(job_id, seq, artifact_load, input_hash)
     with open(os.path.join(workspace_dir, ARTIFACT_FILE), "wb") as fh:
         fh.write(payload)
@@ -116,14 +147,18 @@ def run_stage(spec: dict[str, Any], job_id: str, seq: int,
             sort_keys=True,
         ).encode()
     ).hexdigest()
-    workspace_used = int(prev_result["next_need"]) if prev_result else int(
-        spec.get("workspace", 1))
+    # 根阶段从夹具读初始需求；其余阶段由**直接前置产物**给出的需求之和决定。
+    if deps:
+        workspace_used = sum(int(r["next_need"]) for r in dep_results)
+    else:
+        workspace_used = int(spec.get("workspace", 1))
     # 下一阶段需求由本阶段产物决定：当前占用 + 产物大小 + 额外增长
     next_need = workspace_used + artifact_size + grow
 
     result = {
         "seq": seq,
         "stage": spec.get("name", "stage-%d" % seq),
+        "deps": deps,
         "input_hash": input_hash,
         "output_hash": output_hash,
         "artifact_size": artifact_size,

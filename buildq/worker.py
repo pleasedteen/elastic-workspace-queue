@@ -6,6 +6,10 @@
       jobs/<job_id>/ws/            当前工作区（reload 时整体重建）
       artifacts/<job_id>/<seq>/    每个已确认阶段的产物快照（重启后据此重建工作区）
 
+每个阶段使用**独立**的工作区目录（``jobs/<job_id>/ws-<seq>``），因此同一作业的
+不同分支可以由不同进程并行装载、互不覆盖；汇合阶段按 ``deps`` 读入全部直接前置
+的已确认产物。
+
 关键规则
 --------
 
@@ -84,7 +88,11 @@ class Worker:
 
     # -- 工作区管理 ----------------------------------------------------------
 
-    def _ws_dir(self, job_id: str) -> str:
+    def _ws_dir(self, job_id: str, seq: int) -> str:
+        """每个阶段一个工作区，兄弟分支并行时互不覆盖。"""
+        return os.path.join(self.jobs_root, job_id, "ws-%d" % seq)
+
+    def _legacy_ws_dir(self, job_id: str) -> str:
         return os.path.join(self.jobs_root, job_id, "ws")
 
     def _artifact_dir(self, job_id: str, seq: int) -> str:
@@ -102,15 +110,30 @@ class Worker:
                      os.path.join(dst, fixtures.MANIFEST_FILE))
 
     def _rebuild_workspace(self, job_id: str, seq: int, need: int,
-                           prev_result: Optional[dict[str, Any]]) -> str:
-        """按已确认的阶段产物重建工作区（fresh / reload 共用）。"""
-        ws = self._ws_dir(job_id)
+                           dep_results: list[dict[str, Any]]) -> str:
+        """按已确认的直接前置产物重建工作区（fresh / reload 共用）。
+
+        * 汇合阶段：把**全部**直接前置的产物按稳定名字拷入工作区，内容与先后
+          完成顺序无关；
+        * 顺序阶段：把之前所有阶段的产物链拷回工作区，保证与历史连续。
+        """
+        ws = self._ws_dir(job_id, seq)
         if os.path.exists(ws):
             shutil.rmtree(ws)
-        input_hash = prev_result["output_hash"] if prev_result else "empty"
+        input_hash = fixtures.combine_inputs(dep_results)
         fixtures.init_workspace(ws, job_id, seq, need, input_hash)
-        # 把之前所有阶段的产物链拷回工作区，保证 hash_dir 与历史连续
+        deps = sorted(int(r["seq"]) for r in dep_results)
+        if deps:
+            # 汇合：直接前置产物按稳定名字放好，哈希与完成顺序无关
+            for d in deps:
+                src = self._artifact_dir(job_id, d)
+                if os.path.isdir(src):
+                    shutil.copy2(
+                        os.path.join(src, fixtures.ARTIFACT_FILE),
+                        os.path.join(ws, "input-stage-%d.bin" % d),
+                    )
         if seq > 0:
+            # 顺序/链式阶段沿用旧布局：把此前的产物链拷回工作区
             for prior in range(seq):
                 src = self._artifact_dir(job_id, prior)
                 if os.path.isdir(src):
@@ -118,6 +141,10 @@ class Worker:
                         os.path.join(src, fixtures.ARTIFACT_FILE),
                         os.path.join(ws, "artifact-stage-%d.bin" % prior),
                     )
+        # 兼容旧版本遗留的单工作区目录（复用语义不变）
+        legacy = self._legacy_ws_dir(job_id)
+        if os.path.isdir(legacy):
+            shutil.rmtree(legacy)
         return ws
 
     # -- 阶段执行 ------------------------------------------------------------
@@ -153,18 +180,30 @@ class Worker:
         seq, need, path = claim["seq"], claim["need"], claim["path"]
         try:
             stages = self.sched.list_stages(job_id)
-            prev_result = None
-            if seq > 0:
-                prev_row = stages[seq - 1]
-                prev_result = json.loads(prev_row["result_json"])
+            by_seq = {st["seq"]: st for st in stages}
+            dep_seqs = claim.get("deps") or self.sched.stage_deps(by_seq[seq])
+            dep_results: list[dict[str, Any]] = []
+            for d in dep_seqs:
+                row = by_seq.get(d)
+                if row is None or not row["result_json"]:
+                    raise RuntimeError("前置阶段 %d 缺少已确认结果" % d)
+                dep_results.append(json.loads(row["result_json"]))
+            input_hash = fixtures.combine_inputs(dep_results)
 
-            if path == dbmod.PATH_REUSE:
-                ws = self._ws_dir(job_id)
-                if not os.path.isdir(ws):  # 防御：本地工作区意外丢失 → 退化为 reload
+            ws = self._ws_dir(job_id, seq)
+            if path == dbmod.PATH_REUSE and len(dep_seqs) == 1:
+                # 复用只对唯一直接前置成立：把前置阶段的工作区整体迁移到本阶段目录，
+                # 后续阶段继续沿用（而不是留下空的 ws-<seq> 退化成 reload）。
+                src = self._ws_dir(job_id, dep_seqs[0])
+                if os.path.isdir(src):
+                    if os.path.exists(ws):
+                        shutil.rmtree(ws)
+                    os.replace(src, ws)
+                else:  # 本地工作区意外丢失 → 退化为 reload
                     path = dbmod.PATH_RELOAD
-                    ws = self._rebuild_workspace(job_id, seq, need, prev_result)
+                    ws = self._rebuild_workspace(job_id, seq, need, dep_results)
             else:
-                ws = self._rebuild_workspace(job_id, seq, need, prev_result)
+                ws = self._rebuild_workspace(job_id, seq, need, dep_results)
 
             # 登记实际装载（仅有效租约持有者可写配额归属）
             if not self.sched.mark_loaded(job_id, claim["token"], need):
@@ -174,7 +213,7 @@ class Worker:
             self._start_heartbeat(claim)
 
             result = fixtures.run_stage(
-                claim["spec"], job_id, seq, ws, prev_result)
+                claim["spec"], job_id, seq, ws, dep_results, input_hash=input_hash)
 
             if self._hb_lost.is_set():
                 # 执行期间租约已失效（可能已被其他进程接管），绝不写入进度

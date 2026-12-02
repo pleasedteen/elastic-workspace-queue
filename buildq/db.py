@@ -7,6 +7,9 @@
   工作进程也直接读同一个库；因此服务器崩溃重启后，已确认的进度与结果原样保留。
 * 每个作业在 ``allocations`` 表里有一行，记录它当前占有的工作区额度（``held``）、
   这些额度是否已经装载成真实工作区（``loaded``），以及占有者的租约。
+* 作业夹具是一张 **DAG**：每个阶段的 ``deps`` 列出它的直接前置阶段（缺省为上一阶段，
+  即经典顺序作业）。互不依赖的就绪分支可由多个进程并行执行；汇合阶段只有在**全部
+  直接前置的已确认产物**到齐后才能领取，并按这些前置产物给出的需求之和申请额度。
 * 阶段只有在**该作业拿到足额工作区额度**后才能开始；等待扩容时已经留用的额度
   仍然计入总额度（``SUM(held)`` 始终不超过可配置的总额度 ``workspace_quota``）。
 * 多个作业互相等待对方扩容时（等待图出现环），调度器选择一个受害作业，要求它
@@ -84,11 +87,12 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE TABLE IF NOT EXISTS stages (
     id           TEXT PRIMARY KEY,
     job_id       TEXT NOT NULL REFERENCES jobs(id),
-    seq          INTEGER NOT NULL,           -- 阶段序号，从 0 开始
+    seq          INTEGER NOT NULL,           -- 阶段序号，从 0 开始（也是稳定排序键）
     name         TEXT NOT NULL,
     spec_json    TEXT NOT NULL,
     status       TEXT NOT NULL,
     result_json  TEXT,                      -- 已确认的阶段结果
+    deps_json    TEXT,                      -- 直接前置阶段的 seq 列表（DAG 边）
     started_at   REAL,
     finished_at  REAL,
     UNIQUE(job_id, seq)
@@ -134,6 +138,13 @@ CREATE INDEX IF NOT EXISTS idx_events_job ON events(job_id, id);
 def init_db(conn: sqlite3.Connection, workspace_quota: int) -> None:
     """建表并把可配置的工作区总额度写入 meta（已存在则保留旧值）。"""
     conn.executescript(SCHEMA)
+    # 老库迁移：stages 表早期版本没有 deps_json 列，补上（顺序夹具回填为“上一阶段”）
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(stages)")}
+    if "deps_json" not in cols:
+        conn.execute("ALTER TABLE stages ADD COLUMN deps_json TEXT")
+        conn.execute(
+            "UPDATE stages SET deps_json=CASE WHEN seq=0 THEN '[]'"
+            " ELSE json_array(seq-1) END WHERE deps_json IS NULL")
     row = conn.execute("SELECT value FROM meta WHERE key='workspace_quota'").fetchone()
     if row is None:
         conn.execute(
@@ -181,6 +192,66 @@ def log_event(
 # 提交
 # ---------------------------------------------------------------------------
 
+def _normalize_deps(stages: list[dict[str, Any]]) -> list[list[int]]:
+    """把夹具里的 ``deps`` 规范成每阶段的直接前置 seq 列表。
+
+    * 缺省（顺序夹具）：第 0 阶段无前置，其余阶段直接依赖上一阶段；
+    * 显式给出时，元素可以是阶段序号（int）或阶段名（str），统一解析为序号；
+    * 提交时即拒绝越界、自依赖与任何形式的循环依赖。
+    """
+    names = [str(st.get("name", "stage-%d" % i)) for i, st in enumerate(stages)]
+    name_to_seq: dict[str, int] = {}
+    for i, nm in enumerate(names):
+        name_to_seq.setdefault(nm, i)  # 同名取第一个，保持确定性
+
+    deps: list[list[int]] = []
+    for seq, st in enumerate(stages):
+        raw = st.get("deps")
+        if raw is None:
+            out = [] if seq == 0 else [seq - 1]
+        else:
+            if not isinstance(raw, (list, tuple)):
+                raise ValueError("阶段 %d 的 deps 必须是数组" % seq)
+            out = []
+            for ref in raw:
+                if isinstance(ref, bool):
+                    raise ValueError("阶段 %d 的 deps 含非法引用 %r" % (seq, ref))
+                if isinstance(ref, int):
+                    target = ref
+                elif isinstance(ref, str):
+                    if ref not in name_to_seq:
+                        raise ValueError("阶段 %d 依赖了未知阶段名 %r" % (seq, ref))
+                    target = name_to_seq[ref]
+                else:
+                    raise ValueError("阶段 %d 的 deps 含非法引用 %r" % (seq, ref))
+                if target < 0 or target >= len(stages):
+                    raise ValueError("阶段 %d 依赖了越界阶段 %d" % (seq, target))
+                if target == seq:
+                    raise ValueError("阶段 %d 不能依赖自身（循环依赖）" % seq)
+                if target not in out:
+                    out.append(target)
+        deps.append(sorted(out))
+
+    # 环检测（Kahn）：同时保证依赖只指向已存在的阶段
+    indeg = [len(d) for d in deps]
+    children: list[list[int]] = [[] for _ in stages]
+    for seq, d in enumerate(deps):
+        for p in d:
+            children[p].append(seq)
+    ready = [i for i, n in enumerate(indeg) if n == 0]
+    seen = 0
+    while ready:
+        cur = ready.pop()
+        seen += 1
+        for ch in children[cur]:
+            indeg[ch] -= 1
+            if indeg[ch] == 0:
+                ready.append(ch)
+    if seen != len(stages):
+        raise ValueError("作业存在循环依赖，无法提交")
+    return deps
+
+
 def submit_job(conn: sqlite3.Connection, name: str, spec: dict[str, Any],
                priority: int = 0) -> str:
     """提交一个多阶段作业。spec 结构见 buildq.fixtures。"""
@@ -189,6 +260,7 @@ def submit_job(conn: sqlite3.Connection, name: str, spec: dict[str, Any],
     stages = spec["stages"]
     if not stages:
         raise ValueError("作业至少需要一个阶段")
+    deps = _normalize_deps(stages)  # 循环/越界引用在入队前就拒绝，不写任何状态
     conn.execute("BEGIN IMMEDIATE")
     try:
         conn.execute(
@@ -198,8 +270,8 @@ def submit_job(conn: sqlite3.Connection, name: str, spec: dict[str, Any],
         )
         for seq, st in enumerate(stages):
             conn.execute(
-                "INSERT INTO stages(id, job_id, seq, name, spec_json, status)"
-                " VALUES(?,?,?,?,?,?)",
+                "INSERT INTO stages(id, job_id, seq, name, spec_json, status, deps_json)"
+                " VALUES(?,?,?,?,?,?,?)",
                 (
                     "stg-%s" % uuid.uuid4().hex[:12],
                     job_id,
@@ -207,6 +279,7 @@ def submit_job(conn: sqlite3.Connection, name: str, spec: dict[str, Any],
                     st.get("name", "stage-%d" % seq),
                     json.dumps(st, sort_keys=True),
                     STAGE_QUEUED,
+                    json.dumps(deps[seq]),
                 ),
             )
         conn.execute(
@@ -299,95 +372,157 @@ class Scheduler:
             total_quota = get_quota(conn)
             used = conn.execute("SELECT COALESCE(SUM(held),0) AS x FROM allocations").fetchone()["x"]
 
-            # 候选 = 存在“前置阶段全部成功”的 queued 阶段的作业。
+            # 候选 = 作业里存在“全部直接前置都已成功”的 queued 阶段（DAG 就绪）。
             # 排序：尚未开始的作业优先（让不同作业的小阶段能并行分发到多进程），
             # 其后是运行中的作业——本 worker 已装载的优先（直接复用），再按 FIFO。
             candidates = conn.execute(
                 """
                 SELECT j.id AS job_id, j.submitted_at, j.status AS job_status,
                        a.held AS held, a.loaded AS loaded,
-                       a.owner_worker AS owner_worker,
-                       (SELECT MIN(s.seq) FROM stages s
-                          WHERE s.job_id=j.id AND s.status=?) AS next_seq
+                       a.owner_worker AS owner_worker
                   FROM jobs j JOIN allocations a ON a.job_id=j.id
                  WHERE j.status IN (?, ?)
-                   AND EXISTS (
-                       SELECT 1 FROM stages s
-                        WHERE s.job_id=j.id AND s.status=?
-                          AND s.seq = (
-                              SELECT COUNT(*) FROM stages p
-                               WHERE p.job_id=j.id AND p.status=?))
                  ORDER BY (j.status=?) DESC,                -- queued(未开始) 优先并行
                           (a.owner_worker=?) DESC,           -- 本 worker 已装载优先复用
                           a.held DESC,
                           j.priority DESC,
                           j.submitted_at
                 """,
-                (STAGE_QUEUED, JOB_QUEUED, JOB_RUNNING, STAGE_QUEUED,
-                 STAGE_SUCCEEDED, JOB_QUEUED, worker_id),
+                (JOB_QUEUED, JOB_RUNNING, JOB_QUEUED, worker_id),
             ).fetchall()
 
+            blocked_candidates = []  # 有就绪阶段、但拿不到足额额度的作业
             for cand in candidates:
                 job_id = cand["job_id"]
-                stage_row = conn.execute(
-                    "SELECT * FROM stages WHERE job_id=? AND status=? ORDER BY seq LIMIT 1",
-                    (job_id, STAGE_QUEUED),
-                ).fetchone()
-                # 防御：跳过前置阶段尚未全部确认的阶段（只领取链头）
-                done_before = conn.execute(
-                    "SELECT COUNT(*) AS c FROM stages WHERE job_id=? AND seq<? AND status=?",
-                    (job_id, stage_row["seq"], STAGE_SUCCEEDED)).fetchone()["c"]
-                if done_before != stage_row["seq"]:
+                stages = self.list_stages(job_id)
+                ready = self._ready_stages(stages)
+                if not ready:
                     continue
+                stage_row = ready[0]
                 need = self._stage_need(conn, job_id, stage_row)
                 held = cand["held"]
+
+                # 本作业所有并发存活的阶段（不含目标及其祖先）都会保留工作区，
+                # 必须一并计入本次申请，避免同一作业的分支互相挤占额度。
+                required = self._alive_requirement(stages, stage_row, need)
                 free = total_quota - used
 
-                if held >= need:
+                if held >= required:
                     # 额度已足额：判断复用还是（重新）装载，然后发放租约
                     grant = self._grant(conn, worker_id, job_id, stage_row,
                                         need, held, now)
                     conn.commit()
                     return grant
 
-                if free >= need - held:
+                if free >= required - held:
                     # 全局空闲额度足够扩容：扩容到足额后发放
-                    new_held = need
-                    used += new_held - held
-                    self._grow_allocation(conn, job_id, held, new_held, worker_id, now)
+                    self._grow_allocation(conn, job_id, held, required, worker_id, now)
+                    used += required - held
                     grant = self._grant(conn, worker_id, job_id, stage_row,
-                                        need, new_held, now)
+                                        need, required, now)
                     conn.commit()
                     return grant
                 # 额度不足，继续看下一个候选（小阶段作业可能直接放得下 → 并行）
+                blocked_candidates.append((cand, required))
 
-            # 所有候选都拿不到足额额度 —— 检查是否构成扩容互等死锁
-            busted = self._maybe_bust_deadlock(conn, candidates, total_quota, now)
-            conn.commit()
+            # 所有可推进的作业都拿不到足额额度 —— 检查是否构成扩容互等死锁
+            busted = self._maybe_bust_deadlock(
+                conn, blocked_candidates, total_quota, now)
             if busted:
+                conn.commit()
                 return "retry"  # 状态已变化，外层重试
+            # 没有死锁：本次没有可领取的工作，交给调用方退避轮询
+            conn.commit()
             return None
         except Exception:
             conn.rollback()
             raise
 
+    # -- DAG 结构与阶段需求 -------------------------------------------------
+
+    @staticmethod
+    def stage_deps(stage_row: sqlite3.Row) -> list[int]:
+        """阶段直接前置的 seq 列表；老数据缺列时回退为“上一阶段”。"""
+        raw = stage_row["deps_json"]
+        if raw is None:
+            return [] if stage_row["seq"] == 0 else [stage_row["seq"] - 1]
+        return [int(x) for x in json.loads(raw)]
+
+    def _ready_stages(self, stages: list[sqlite3.Row]) -> list[sqlite3.Row]:
+        """返回所有“可立即开始”的 queued 阶段（直接前置全部已确认），按 seq 排序。"""
+        by_seq = {st["seq"]: st for st in stages}
+        ready = []
+        for st in stages:
+            if st["status"] != STAGE_QUEUED:
+                continue
+            deps = self.stage_deps(st)
+            if all(d in by_seq and by_seq[d]["status"] == STAGE_SUCCEEDED
+                   for d in deps):
+                ready.append(st)
+        return sorted(ready, key=lambda r: r["seq"])
+
+    def _alive_requirement(self, stages: list[sqlite3.Row],
+                           target: sqlite3.Row, need: int) -> int:
+        """申请 ``target`` 时机体总共需要多少工作区。
+
+        汇合阶段的需求是各直接前置产物给出的需求之和；此外，其他并发存活、
+        又不属于 target 祖先链的阶段（例如并行分支）也各自保留工作区，
+        一并计入，保证同一作业内部不会互相挤占额度。
+        """
+        deps_map = {st["seq"]: self.stage_deps(st) for st in stages}
+        target_seq = target["seq"]
+        ancestors: set[int] = set()
+        stack = list(deps_map.get(target_seq, []))
+        while stack:
+            x = stack.pop()
+            if x in ancestors:
+                continue
+            ancestors.add(x)
+            stack.extend(deps_map.get(x, []))
+
+        # 某已确认阶段若已被某个阶段（运行中或已确认的直接子阶段）接管/折叠，
+        # 它的工作区就不再单独保留，避免重复计入。
+        folded: set[int] = set()
+        for st in stages:
+            if st["status"] in (STAGE_RUNNING, STAGE_SUCCEEDED):
+                folded.update(deps_map.get(st["seq"], []))
+
+        total = need
+        for st in stages:
+            seq = st["seq"]
+            if seq == target_seq or seq in ancestors:
+                continue
+            if st["status"] == STAGE_RUNNING:
+                # 运行中分支的工作区仍然真实占用：按其实际装载量计
+                total += self._stage_need(self.conn, st["job_id"], st)
+            elif st["status"] == STAGE_SUCCEEDED and seq not in folded:
+                # 已确认但尚未被后续阶段折叠的分支：工作区仍在，按其装载量计
+                # （即该阶段结果的 workspace_used，而非它给下一阶段的需求）
+                res = json.loads(st["result_json"])
+                total += int(res.get("workspace_used", res["next_need"]))
+        return total
+
     def _stage_need(self, conn: sqlite3.Connection, job_id: str,
                     stage_row: sqlite3.Row) -> int:
         """阶段需要的工作区额度。
 
-        第 0 阶段由夹具显式给出；后续阶段的需求“由上一阶段的产物决定”——
-        读取上一阶段已确认结果里的 ``next_need``。
+        根阶段（无前置）由夹具显式给出 ``workspace``；其余阶段的需求“由直接前置
+        的已确认产物决定”——汇合阶段按各前置产物给出的需求之和申请。
         """
-        seq = stage_row["seq"]
-        if seq == 0:
+        deps = self.stage_deps(stage_row)
+        if not deps:
             return int(json.loads(stage_row["spec_json"]).get("workspace", 1))
-        prev = conn.execute(
-            "SELECT result_json FROM stages WHERE job_id=? AND seq=?",
-            (job_id, seq - 1),
-        ).fetchone()
-        if prev is None or not prev["result_json"]:
-            raise RuntimeError("上一阶段缺少已确认结果，无法确定工作区需求")
-        return int(json.loads(prev["result_json"])["next_need"])
+        total = 0
+        for d in deps:
+            prev = conn.execute(
+                "SELECT status, result_json FROM stages WHERE job_id=? AND seq=?",
+                (job_id, d),
+            ).fetchone()
+            if (prev is None or prev["status"] != STAGE_SUCCEEDED
+                    or not prev["result_json"]):
+                raise RuntimeError("前置阶段 %d 缺少已确认结果，无法确定工作区需求" % d)
+            total += int(json.loads(prev["result_json"])["next_need"])
+        return total
 
     def _grow_allocation(self, conn, job_id, old_held, new_held, worker_id, now):
         conn.execute(
@@ -399,30 +534,38 @@ class Scheduler:
 
     def _grant(self, conn, worker_id, job_id, stage_row, need, held, now):
         """额度已足额：确定执行路径、写租约、把阶段置为 running。"""
-        seq = stage_row["seq"]
+        deps = self.stage_deps(stage_row)
         alloc = conn.execute(
             "SELECT * FROM allocations WHERE job_id=?", (job_id,)
         ).fetchone()
-        # 只有仍然持有“当前有效租约”的归属才算数；租约在阶段间迁移、
-        # 作业收尾/被回收/接管时删除，旧的 owner_token 痕迹不能用于复用判定。
-        active = conn.execute(
-            "SELECT * FROM leases WHERE job_id=? AND worker_id=? AND expires_at>?",
-            (job_id, worker_id, now),
-        ).fetchone()
-        is_same_worker = active is not None and alloc["owner_worker"] == worker_id
+        # 复用只对“本进程刚填好、且正是本阶段唯一直接前置”的那个工作区成立。
+        # 只看本作业的任意存活租约是不够的：并行的兄弟分支可能属于别的进程，
+        # 而同一进程上的兄弟分支也不含本阶段所需的前置产物。汇合阶段有多个前置，
+        # 必须按全部前置产物重新装载，绝不复用单个分支的工作区。
+        active = None
+        if len(deps) == 1:
+            active = conn.execute(
+                "SELECT * FROM leases WHERE job_id=? AND worker_id=?"
+                " AND expires_at>? AND stage_id IN"
+                " (SELECT id FROM stages WHERE job_id=? AND seq IN (%s))"
+                % ",".join("?" * len(deps)),
+                (job_id, worker_id, now, job_id, *deps),
+            ).fetchone()
+        is_same_worker = active is not None and alloc["loaded"] > 0
 
-        if seq == 0:
-            # 第 0 阶段：全新装载
+        if not deps:
+            # 根阶段：全新装载
             path = PATH_FRESH
             new_loaded = 0  # 等 worker 实际装载后再 mark_loaded
-        elif alloc["loaded"] == 0 or not is_same_worker:
-            # 工作区曾被交还（死锁解除）或原进程租约失效：重新装载后接续
-            path = PATH_RELOAD
-            new_loaded = 0
-        else:
+        elif len(deps) == 1 and is_same_worker:
             # 同一进程沿用已填好的工作区直接进入下一阶段
             path = PATH_REUSE
             new_loaded = alloc["loaded"]
+        else:
+            # 工作区曾被交还（死锁解除）、原进程租约失效，或这是汇合阶段
+            # （必须读入全部前置产物）：重新装载后接续
+            path = PATH_RELOAD
+            new_loaded = 0
 
         token = uuid.uuid4().hex
         if active is not None:
@@ -455,13 +598,14 @@ class Scheduler:
         )
         log_event(conn, "stage_claimed", job_id=job_id, stage_id=stage_row["id"],
                   worker_id=worker_id, path=path,
-                  detail={"seq": seq, "need": need, "held": held})
+                  detail={"seq": stage_row["seq"], "need": need, "held": held})
         return {
             "job_id": job_id,
             "stage_id": stage_row["id"],
-            "seq": seq,
+            "seq": stage_row["seq"],
             "stage_name": stage_row["name"],
             "spec": json.loads(stage_row["spec_json"]),
+            "deps": deps,
             "token": token,
             "fencing": fencing,
             "path": path,
@@ -469,40 +613,36 @@ class Scheduler:
             "expires_at": expires,
         }
 
-    def _maybe_bust_deadlock(self, conn, candidates, total_quota, now) -> bool:
+    def _maybe_bust_deadlock(self, conn, blocked, total_quota, now) -> bool:
         """扩容互等时让一个受害作业交还工作区。
 
-        判定：所有未完成作业都在等额度，且没有任何作业能靠现有空闲额度满足，
-        并且每个等待者都有健康租约（说明它们真的会一直占着等）——即形成等待环。
-        选择当前持有额度最少、且不在本进程临界区的作业作为受害者（确定性、
-        不会让大作业永远饿死：已 held=0 的作业不选）。
+        入参 ``blocked`` 是本次领取尝试中**拥有就绪阶段、却拿不到足额额度**的作业
+        ``(candidate, required)`` 列表。若队列里还有任何可推进的作业（有就绪阶段
+        且本次没试到，或试过但能放下），它就不会出现在这里——调用方只在整轮都
+        拿不到额度时才来询问，因此这里只需确认受害者存在。
+
+        选择当前持有额度最少、最早提交的作业作为受害者（确定性、不会让大作业
+        永远饿死：已 held=0 的作业不选）。
         """
-        if not candidates:
+        if not blocked:
             return False
-        free = total_quota - conn.execute(
-            "SELECT COALESCE(SUM(held),0) AS x FROM allocations"
-        ).fetchone()["x"]
-        # 是否每个候选都无法被当前空闲额度满足
-        blocked = []
-        for cand in candidates:
-            stage_row = conn.execute(
-                "SELECT * FROM stages WHERE job_id=? AND status=? ORDER BY seq LIMIT 1",
-                (cand["job_id"], STAGE_QUEUED),
-            ).fetchone()
-            need = self._stage_need(conn, cand["job_id"], stage_row)
-            if cand["held"] < need and free < need - cand["held"]:
-                blocked.append((cand, need))
-        if len(blocked) != len(candidates):
-            return False  # 还有作业能推进，不算死锁
-        # 所有作业互等。受害者必须是“占着额度不放”的等待者（held>0）。
-        # 阶段间隙的作业持有的是存续租约（绑定刚完成的阶段），同样算健康占有者；
-        # held=0 的作业没占任何东西，不可能是环的贡献者，跳过。
-        victims = [cand for cand, _need in blocked if cand["held"] > 0]
+        # 受害者必须是“占着额度不放”的等待者（held>0），且**没有任何正在运行的分支**：
+        # 运行中的分支仍在真实使用工作区，不能被收回（否则其工作区脱离额度核算）；
+        # 它一定会推进（完成或被 reaper 接管），所以排除它不会造成活锁。
+        victims = []
+        for cand, req in blocked:
+            if cand["held"] <= 0:
+                continue
+            running = conn.execute(
+                "SELECT COUNT(*) AS c FROM stages WHERE job_id=? AND status=?",
+                (cand["job_id"], STAGE_RUNNING)).fetchone()["c"]
+            if running == 0:
+                victims.append((cand, req))
         if not victims:
             return False
         # 确定性：持有最少 → 最早提交。被交还后 held=0 立即退出受害者集合，
         # 环被打破，其余作业得以扩容，因此不会活锁。
-        victim = sorted(victims, key=lambda c: (c["held"], c["submitted_at"]))[0]
+        victim = sorted(victims, key=lambda v: (v[0]["held"], v[0]["submitted_at"]))[0][0]
         conn.execute(
             "UPDATE allocations SET held=0, loaded=0, owner_worker=NULL, owner_token=NULL,"
             " owner_fencing=NULL, updated_at=? WHERE job_id=?",
@@ -515,23 +655,32 @@ class Scheduler:
     # -- 装载完成登记（worker 建好工作区后调用） ----------------------------
 
     def mark_loaded(self, job_id: str, token: str, loaded_amount: int) -> bool:
-        """工作区已实际装载：把 loaded 记为 held。必须持有当前有效租约。"""
+        """工作区已实际装载：把 loaded 记为 held。必须持有当前有效租约。
+
+        DAG 作业可能同时在多个进程上跑不同分支，因此这里按**租约 token** 校验，
+        而不是按每作业唯一的 ``owner_token``——否则后领取的分支会把先领取分支的
+        归属覆盖掉，导致其装载登记被误拒。
+        """
         with self._lock:
             conn = self.conn
             conn.execute("BEGIN IMMEDIATE")
             try:
-                row = conn.execute(
-                    "SELECT a.* FROM allocations a WHERE a.job_id=?", (job_id,)
+                lease = conn.execute(
+                    "SELECT * FROM leases WHERE job_id=? AND token=? AND expires_at>?",
+                    (job_id, token, time.time()),
                 ).fetchone()
-                if not row or row["owner_token"] != token:
+                if lease is None:
                     conn.rollback()
                     return False
                 conn.execute(
-                    "UPDATE allocations SET loaded=?, updated_at=? WHERE job_id=?",
-                    (loaded_amount, time.time(), job_id),
+                    "UPDATE allocations SET loaded=?, owner_worker=?, owner_token=?,"
+                    " owner_fencing=?, updated_at=? WHERE job_id=?",
+                    (loaded_amount, lease["worker_id"], token,
+                     lease["fencing"], time.time(), job_id),
                 )
                 log_event(conn, "workspace_loaded", job_id=job_id,
-                          worker_id=row["owner_worker"], detail={"loaded": loaded_amount})
+                          stage_id=lease["stage_id"], worker_id=lease["worker_id"],
+                          detail={"loaded": loaded_amount})
                 conn.commit()
                 return True
             except Exception:
@@ -618,15 +767,18 @@ class Scheduler:
                     "SELECT COUNT(*) AS c FROM stages WHERE job_id=? AND status=?",
                     (job_id, STAGE_QUEUED)).fetchone()["c"]
                 if remaining == 0:
-                    # 最后阶段：汇总所有已确认阶段结果为最终结果
+                    # 全部阶段完成：按阶段序号汇总已确认结果为最终结果（DAG 下
+                    # 阶段完成顺序无关，排序后结果稳定）
                     rows = conn.execute(
-                        "SELECT seq, name, result_json FROM stages WHERE job_id=? ORDER BY seq",
+                        "SELECT seq, name, result_json, deps_json FROM stages"
+                        " WHERE job_id=? ORDER BY seq",
                         (job_id,)).fetchall()
                     final = {
                         "job_id": job_id,
                         "status": JOB_SUCCEEDED,
                         "stages": [
                             {"seq": r["seq"], "name": r["name"],
+                             "deps": json.loads(r["deps_json"] or "[]"),
                              "result": json.loads(r["result_json"])}
                             for r in rows
                         ],
@@ -669,6 +821,11 @@ class Scheduler:
                 conn.execute(
                     "UPDATE stages SET status=?, finished_at=? WHERE id=?",
                     (STAGE_FAILED, now, stage_id),
+                )
+                # 未完成的阶段标记为失败（汇合作业的其他分支不再等待）
+                conn.execute(
+                    "UPDATE stages SET status=?, finished_at=? WHERE job_id=?"
+                    " AND status=?", (STAGE_FAILED, now, job_id, STAGE_QUEUED),
                 )
                 conn.execute("DELETE FROM leases WHERE job_id=?", (job_id,))
                 conn.execute(
@@ -718,15 +875,24 @@ class Scheduler:
                         "UPDATE stages SET status=? WHERE id=? AND status=?",
                         (STAGE_QUEUED, lease["stage_id"], STAGE_RUNNING),
                     )
-                    conn.execute("DELETE FROM leases WHERE job_id=?",
-                                 (lease["job_id"],))
-                    # 配额归属清空但**保留 held**：等待扩容时留用的额度仍计入总额，
-                    # 接手进程重新装载（reload）后继续使用同一额度。
-                    conn.execute(
-                        "UPDATE allocations SET loaded=0, owner_worker=NULL,"
-                        " owner_token=NULL, owner_fencing=NULL, updated_at=? WHERE job_id=?",
-                        (now, lease["job_id"]),
-                    )
+                    # 只删这条过期租约：DAG 作业可能还有别的分支持有未过期的
+                    # 健康租约，不能被一个失约分支连坐清掉。
+                    conn.execute("DELETE FROM leases WHERE stage_id=?",
+                                 (lease["stage_id"],))
+                    # 同一作业若仍有其他未过期的健康租约，其工作区无需作废；
+                    # 否则清空归属（**保留 held**：等待扩容时留用的额度仍计入总额，
+                    # 接手进程重新装载 reload 后继续使用同一额度）。
+                    alive = conn.execute(
+                        "SELECT COUNT(*) AS c FROM leases WHERE job_id=? AND expires_at>?",
+                        (lease["job_id"], now),
+                    ).fetchone()["c"]
+                    if alive == 0:
+                        conn.execute(
+                            "UPDATE allocations SET loaded=0, owner_worker=NULL,"
+                            " owner_token=NULL, owner_fencing=NULL, updated_at=?"
+                            " WHERE job_id=?",
+                            (now, lease["job_id"]),
+                        )
                     log_event(conn, "lease_expired", job_id=lease["job_id"],
                               stage_id=lease["stage_id"],
                               detail={"old_worker": lease["worker_id"],

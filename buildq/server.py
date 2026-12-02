@@ -38,7 +38,10 @@ API_DOC = {
                     "stages": [
                         {
                             "name": "阶段名",
-                            "workspace": "本阶段工作区额度（仅第 0 阶段需要）",
+                            "deps": "可选，直接前置阶段：序号(int) 或阶段名(str) 的数组；"
+                                    "缺省为上一阶段（即顺序作业）。可形成分叉/汇合 DAG；"
+                                    "循环依赖在提交时拒绝",
+                            "workspace": "本阶段工作区额度（仅无前置的根阶段需要）",
                             "grow": "下一阶段相对本阶段产物新增的额度",
                             "artifact": {"size": "产物占用单位", "load": "构件字节数"},
                             "sleep": "模拟构建秒数",
@@ -47,15 +50,17 @@ API_DOC = {
                 },
             },
             "returns": {"job_id": "作业 ID"},
+            "errors": {"400": "夹具非法（如循环依赖/越界 deps/空 stages）"},
         },
         "GET /jobs": "列出全部作业",
-        "GET /jobs/<id>": "作业进度与最终结果",
+        "GET /jobs/<id>": "作业进度与最终结果（每阶段含 deps）",
         "GET /jobs/<id>/events": "运行事件记录（path: fresh | reuse | reload）",
         "GET /quota": "工作区总额度/已用/各作业归属",
         "GET /health": "健康检查",
     },
     "quota_semantics": [
         "各阶段须拿到足额工作区配额才能开始",
+        "汇合阶段等待全部直接前置确认后，按其产物给出的需求之和足额申请",
         "等待扩容时已留用的额度仍计入总额度",
         "扩容互等时调度器让部分作业交还工作区，之后重新装载（reload）接续",
         "同一进程可沿用已填好的工作区进入下一阶段（reuse）",
@@ -69,6 +74,7 @@ def _job_to_dict(row: Any, sched: dbmod.Scheduler) -> dict[str, Any]:
     for st in sched.list_stages(row["id"]):
         item = {
             "seq": st["seq"], "name": st["name"], "status": st["status"],
+            "deps": dbmod.Scheduler.stage_deps(st),
             "started_at": st["started_at"], "finished_at": st["finished_at"],
         }
         if st["result_json"]:
@@ -153,7 +159,12 @@ def make_handler(db_path: str):
                 return
             conn = self._conn()
             try:
-                job_id = dbmod.submit_job(conn, name, spec, priority=priority)
+                try:
+                    job_id = dbmod.submit_job(conn, name, spec, priority=priority)
+                except ValueError as exc:
+                    # 循环依赖、越界引用等夹具结构错误：拒绝入队（不写任何状态）
+                    self._send(400, {"error": "invalid spec: %s" % exc})
+                    return
                 self._send(201, {"job_id": job_id,
                                  "progress": "/jobs/%s" % job_id})
             finally:

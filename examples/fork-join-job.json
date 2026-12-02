@@ -1,0 +1,12 @@
+{
+  "name": "demo-fork-join",
+  "spec": {
+    "stages": [
+      {"name": "checkout", "workspace": 2, "artifact": {"size": 1, "load": 64}, "sleep": 0.8},
+      {"name": "compile-linux", "deps": ["checkout"], "artifact": {"size": 2, "load": 64}, "sleep": 1.0},
+      {"name": "compile-macos", "deps": ["checkout"], "artifact": {"size": 2, "load": 64}, "sleep": 1.0},
+      {"name": "package", "deps": ["compile-linux", "compile-macos"], "grow": 1,
+       "artifact": {"size": 1, "load": 96}, "sleep": 0.8}
+    ]
+  }
+}

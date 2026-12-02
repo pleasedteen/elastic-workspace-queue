@@ -175,5 +175,173 @@ class SchedulerInvariants(unittest.TestCase):
         self.assertEqual(len(seen), 4)
 
 
+class DagInvariants(unittest.TestCase):
+    """分叉/汇合（DAG）相关的调度不变量。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="buildq-dag-")
+        self.conn = dbmod.connect(os.path.join(self.tmp, "q.db"))
+        dbmod.init_db(self.conn, workspace_quota=20)
+        self.sched = dbmod.Scheduler(self.conn, lease_ttl=30.0)
+
+    def tearDown(self) -> None:
+        self.conn.close()
+
+    def _claim(self, worker):
+        c = self.sched.claim_next_stage(worker)
+        if c is not None:
+            c["_worker"] = worker
+            self.sched.mark_loaded(c["job_id"], c["token"], c["need"])
+        return c
+
+    def _finish(self, claim, next_need, out, workspace_used=None):
+        result = {"next_need": next_need, "output_hash": out}
+        if workspace_used is not None:
+            result["workspace_used"] = workspace_used
+        assert self.sched.complete_stage(
+            claim["job_id"], claim["stage_id"], claim["token"],
+            claim["fencing"], result, claim["_worker"])
+
+    def _diamond(self):
+        return {"stages": [
+            {"name": "root", "workspace": 2, "artifact": {"size": 1}},
+            {"name": "left", "deps": ["root"], "artifact": {"size": 1}},
+            {"name": "right", "deps": [0], "artifact": {"size": 1}},
+            {"name": "join", "deps": ["left", "right"], "artifact": {"size": 1}},
+        ]}
+
+    def test_cycle_and_bad_deps_rejected_at_submit(self) -> None:
+        """提交即拒绝循环依赖/越界/自依赖，且不写入任何作业。"""
+        bad_specs = [
+            {"stages": [{"name": "a", "deps": ["b"]},
+                        {"name": "b", "deps": ["a"]}]},
+            {"stages": [{"name": "a", "deps": [0]}]},
+            {"stages": [{"name": "a", "deps": [3]}]},
+            {"stages": [{"name": "a", "deps": ["missing"]}]},
+        ]
+        before = len(self.sched.list_jobs())
+        for spec in bad_specs:
+            with self.assertRaises(ValueError):
+                dbmod.submit_job(self.conn, "bad", spec)
+        self.assertEqual(len(self.sched.list_jobs()), before)
+
+    def test_fork_join_quota_is_sum_of_deps(self) -> None:
+        """汇合需求 = 各直接前置产物给出的需求之和；汇合等齐前置才可领取。"""
+        j = dbmod.submit_job(self.conn, "diamond", self._diamond())
+        root = self._claim("w0")
+        self.assertEqual(root["seq"], 0)
+        self._finish(root, next_need=4, out="h0")
+        # 两个分支都可领取（不同进程）
+        a = self._claim("w0")
+        b = self._claim("w1")
+        self.assertEqual({a["seq"], b["seq"]}, {1, 2})
+        # 只完成一个分支时，汇合不可领取
+        self._finish(a, next_need=5, out="hA" if a["seq"] == 1 else "hB")
+        self.assertIsNone(self._claim("w2"))
+        # 两个都完成后，汇合 need = 5 + 6，申请前 held 已含分支存活额度
+        other = b
+        self._finish(other, next_need=6,
+                     out="hB" if other["seq"] == 2 else "hA")
+        join = self._claim("w2")
+        self.assertIsNotNone(join)
+        self.assertEqual(join["seq"], 3)
+        self.assertEqual(join["need"], 11)
+        snap = self.sched.quota_snapshot()
+        self.assertLessEqual(snap["used"], snap["total"])
+        self._finish(join, next_need=12, out="hJ")
+        self.assertEqual(self.sched.get_job(j)["status"], dbmod.JOB_SUCCEEDED)
+
+    def test_fork_join_reload_from_confirmed_progress(self) -> None:
+        """汇合阶段所在作业交还后，接手者从已确认分支结果 reload 接续。"""
+        dbmod.submit_job(self.conn, "diamond", self._diamond())
+        root = self._claim("w0")
+        self._finish(root, next_need=4, out="h0")
+        a = self._claim("w0")
+        b = self._claim("w1")
+        self._finish(a, next_need=5, out="hA" if a["seq"] == 1 else "hB")
+        # 分支 b 失租：阶段重新排队、租约删除
+        self.conn.execute("UPDATE leases SET expires_at=? WHERE stage_id=?",
+                          (time.time() - 1, b["stage_id"]))
+        self.conn.commit()
+        self.sched.reap_expired_leases()
+        taken = self._claim("w2")
+        self.assertEqual(taken["seq"], b["seq"])
+        self.assertEqual(taken["path"], dbmod.PATH_RELOAD)
+        self._finish(taken, next_need=6, out="hB" if b["seq"] == 2 else "hA")
+        join = self._claim("w0")
+        self.assertEqual(join["seq"], 3)
+        self.assertEqual(join["need"], 11)
+        self._finish(join, next_need=12, out="hJ")
+
+    def test_reaping_one_branch_keeps_other_branch_lease(self) -> None:
+        """一个分支失租不连坐同一作业另一分支的健康租约。"""
+        dbmod.submit_job(self.conn, "diamond", self._diamond())
+        root = self._claim("w0")
+        self._finish(root, next_need=4, out="h0")
+        a = self._claim("w0")
+        b = self._claim("w1")
+        self.conn.execute("UPDATE leases SET expires_at=? WHERE stage_id=?",
+                          (time.time() - 1, b["stage_id"]))
+        self.conn.commit()
+        self.sched.reap_expired_leases()
+        # a 的阶段仍是 running、租约仍有效
+        stage_a = self.conn.execute(
+            "SELECT status FROM stages WHERE id=?", (a["stage_id"],)).fetchone()
+        self.assertEqual(stage_a["status"], dbmod.STAGE_RUNNING)
+        lease_a = self.conn.execute(
+            "SELECT * FROM leases WHERE stage_id=?", (a["stage_id"],)).fetchone()
+        self.assertIsNotNone(lease_a)
+        self.assertTrue(self.sched.heartbeat(
+            a["job_id"], a["stage_id"], a["token"], a["fencing"]))
+
+    def test_sibling_branch_workspace_counts_when_claiming_second(self) -> None:
+        """领取第二条分支时，已确认但未被折叠的第一条分支工作区仍占额度。"""
+        spec = {"stages": [
+            {"name": "root", "workspace": 4, "artifact": {"size": 2}},
+            {"name": "l", "deps": [0], "artifact": {"size": 2}},
+            {"name": "r", "deps": [0], "artifact": {"size": 2}},
+        ]}
+        j = dbmod.submit_job(self.conn, "siblings", spec)
+        root = self._claim("w0")  # need 4 → next_need 6
+        self.assertEqual(root["need"], 4)
+        self._finish(root, next_need=6, out="h0", workspace_used=4)
+        left = self._claim("w0")  # need 6
+        self.assertEqual(left["need"], 6)
+        self._finish(left, next_need=8, out="hl", workspace_used=6)
+        # 领取右分支时：自身需求 6 + 左分支工作区 6（workspace_used） = 12
+        right = self._claim("w1")
+        self.assertIsNotNone(right)
+        self.assertEqual(right["need"], 6)
+        self.assertEqual(self.sched.quota_snapshot()["used"], 12)
+        self.assertLessEqual(self.sched.quota_snapshot()["used"], 20)
+
+    def test_oversized_merge_stage_never_starts(self) -> None:
+        """汇合阶段自身需求超过总额度时永远无法开始（容量约束，非死锁）。"""
+        tmpq = 10
+        conn = dbmod.connect(os.path.join(self.tmp, "small.db"))
+        dbmod.init_db(conn, workspace_quota=tmpq)
+        sched = dbmod.Scheduler(conn, lease_ttl=30.0)
+        spec = {"stages": [
+            {"name": "root", "workspace": 2, "artifact": {"size": 2}},
+            {"name": "l", "deps": [0], "grow": 1, "artifact": {"size": 2}},
+            {"name": "r", "deps": [0], "grow": 1, "artifact": {"size": 2}},
+            {"name": "join", "deps": [1, 2], "artifact": {"size": 1}},
+        ]}
+        j = dbmod.submit_job(conn, "too-wide-join", spec)
+        # root(need 2, next_need 4) → 分支各 need 4, next_need 7 → join 需 7+7=14 > 10
+        for w, expect_need in (("w0", 2), ("w1", 4), ("w2", 4)):
+            c = sched.claim_next_stage(w)
+            self.assertIsNotNone(c, "应能领取阶段")
+            self.assertEqual(c["need"], expect_need)
+            sched.mark_loaded(j, c["token"], c["need"])
+            sched.complete_stage(
+                j, c["stage_id"], c["token"], c["fencing"],
+                {"next_need": 7 if expect_need > 2 else 4, "output_hash": "h",
+                 "workspace_used": expect_need}, w)
+        self.assertIsNone(sched.claim_next_stage("w3"))
+        self.assertNotEqual(sched.get_job(j)["status"], dbmod.JOB_SUCCEEDED)
+        conn.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

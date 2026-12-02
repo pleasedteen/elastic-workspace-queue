@@ -98,6 +98,12 @@ def run_stage(spec: dict[str, Any], job_id: str, seq: int,
         import time
         time.sleep(sleep_s)
 
+    # 确定性失败：夹具显式声明 fail 时抛出固定错误，用于验证失败作业同样
+    # 走“清理完成才归还额度”的路径
+    if spec.get("fail"):
+        raise RuntimeError("deterministic fixture failure at stage %d"
+                           % spec.get("name", seq))
+
     artifact_size = int(spec.get("artifact", {}).get("size", 1))
     artifact_load = int(spec.get("artifact", {}).get("load", 32))
     grow = int(spec.get("grow", 0))

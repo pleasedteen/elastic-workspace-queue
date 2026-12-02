@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,7 @@ from typing import Any
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from buildq import db as dbmod  # noqa: E402
 from buildq import fixtures  # noqa: E402
 
 HARD_DEADLINE = 75.0  # 秒，留 5 秒余量给进程清理，满足 80 秒要求
@@ -147,14 +149,62 @@ def start_server(db: str, port: int, quota: int, logf: Any) -> subprocess.Popen:
 
 def start_worker(db: str, workdir: str, logf: Any,
                  worker_id: str | None = None,
-                 lease_ttl: float | None = None) -> subprocess.Popen:
+                 lease_ttl: float | None = None,
+                 cleanup_ttl: float | None = None,
+                 cleanup_gate: str | None = None) -> subprocess.Popen:
     cmd = [sys.executable, "-m", "buildq.worker", "--db", db,
            "--workdir", workdir]
     if worker_id:
         cmd += ["--worker-id", worker_id]
     if lease_ttl is not None:
         cmd += ["--lease-ttl", str(lease_ttl)]
+    if cleanup_ttl is not None:
+        cmd += ["--cleanup-ttl", str(cleanup_ttl)]
+    if cleanup_gate is not None:
+        cmd += ["--cleanup-gate", cleanup_gate]
     return subprocess.Popen(cmd, cwd=ROOT, stdout=logf, stderr=subprocess.STDOUT)
+
+
+# ---------------------------------------------------------------------------
+# 直接读 SQLite 的只读辅助（自验证清理任务的持久化状态机用）
+# ---------------------------------------------------------------------------
+
+def db_query(db: str, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+    conn = sqlite3.connect(db, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    finally:
+        conn.close()
+
+
+def wait_cleanup_state(db: str, status: str, timeout: float,
+                       reason: str | None = None) -> list[dict[str, Any]]:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        sql = "SELECT * FROM cleanups WHERE status=?"
+        params: tuple = (status,)
+        if reason:
+            sql += " AND reason=?"
+            params = (status, reason)
+        rows = db_query(db, sql + " ORDER BY id", params)
+        if rows:
+            return rows
+        time.sleep(0.1)
+    raise AssertionError("清理任务在 %.1fs 内未进入状态 %s" % (timeout, status))
+
+
+def wait_no_pending_cleanup(db: str, timeout: float) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        rows = db_query(
+            db,
+            "SELECT COUNT(*) AS c FROM cleanups WHERE status!=?",
+            (dbmod.CLEANUP_DONE,))
+        if rows[0]["c"] == 0:
+            return
+        time.sleep(0.15)
+    raise AssertionError("%.1fs 后仍有未完成的清理任务" % timeout)
 
 
 # ---------------------------------------------------------------------------
@@ -290,11 +340,18 @@ def main() -> int:
             for j in big_jobs for s in range(2))
         rep.check(ok_big, "reload 与 reuse 两条路径的最终结果完全一致")
 
-        # 额度守恒：任意时刻 held 总和不超过总额度
+        # 额度守恒：任意时刻 held 总和不超过总额度；物理清理完成后全额归还
         q = http(base, "GET", "/quota")
-        rep.check(q["used"] <= q["total"] and q["used"] == 0,
-                  "工作区额度守恒且作业完成后全额归还",
-                  "total=%d used=%d" % (q["total"], q["used"]))
+        rep.check(q["used"] <= q["total"],
+                  "工作区额度任何时候都不超过总额度",
+                  "total=%d used=%d cleaning=%d"
+                  % (q["total"], q["used"], q.get("cleaning", 0)))
+        wait_no_pending_cleanup(db, timeout=10.0)
+        q2 = http(base, "GET", "/quota")
+        rep.check(q2["used"] == 0 and q2.get("cleaning", 0) == 0,
+                  "物理工作区清理完成后额度才全额归还（/quota 含 cleaning 字段）",
+                  "total=%d used=%d cleaning=%d"
+                  % (q2["total"], q2["used"], q2.get("cleaning", 0)))
 
         # =================================================================
         # 3. 故障接手（租约超时）
@@ -366,9 +423,190 @@ def main() -> int:
         rep.check(ok_fo, "故障接手后的最终结果与期望一致")
 
         # =================================================================
-        # 4. 队列服务器重启
+        # 4. 清理生命周期：待清理占额度、卡住不阻塞他人、强杀后重启接续、只还一次
         # =================================================================
-        rep.section("4. 队列服务器重启后的持久化与续跑")
+        rep.section("4. 工作区清理与额度归还（卡住/强杀/重启接续/只还一次）")
+        # 4.0 先停掉所有救援 worker，从干净的进程集合开始
+        for w in list(procs):
+            if w is not server and w.poll() is None:
+                w.terminate()
+                try:
+                    w.wait(timeout=5)
+                except Exception:
+                    w.kill()
+                procs.remove(w)
+
+        gate = os.path.join(tmp, "cleanup-blocked.flag")
+        with open(gate, "w", encoding="utf-8") as fh:
+            fh.write("blocked\n")
+        stuck_log = open(os.path.join(logs, "stuck-worker.log"), "w",
+                         encoding="utf-8")
+        # 短清理租约（2s）：强杀后 2 秒即可被接续，控制总耗时
+        stuck_worker = start_worker(db, workdir, stuck_log,
+                                    worker_id="stuck",
+                                    cleanup_ttl=2.0, cleanup_gate=gate)
+        procs.append(stuck_worker)
+
+        # 4.1 一个占 6 额度的作业：成功后工作区进入待清理，且被 stuck 领取后卡住
+        spec_hold = {
+            "stages": [
+                {"name": "hold", "workspace": 6, "grow": 0,
+                 "artifact": {"size": 1, "load": 48}, "sleep": 0.4},
+            ]
+        }
+        jh = submit(base, "cleanup-hold", spec_hold)
+        hold_job = wait_status(base, jh, min(15.0, deadline_left()))
+        rep.check(hold_job["status"] == "succeeded",
+                  "占用 6 额度的作业本身正常成功（历史结果可查）")
+        # 作业已成功但清理未完成：额度继续计入 /quota
+        q_hold = http(base, "GET", "/quota")
+        rep.check(q_hold["used"] == 6 and q_hold["cleaning"] == 6,
+                  "作业结束后待清理的占用继续计入 /quota",
+                  "used=%d cleaning=%d free=%d"
+                  % (q_hold["used"], q_hold["cleaning"], q_hold["free"]))
+        # 等 stuck 进程把清理任务领走并卡在阻塞门（任务保持 running、心跳不断）
+        running = wait_cleanup_state(db, dbmod.CLEANUP_RUNNING, 10.0)
+        rep.check(len(running) == 1 and running[0]["worker_id"] == "stuck",
+                  "清理任务被领取并保持 running（物理清理进行中）",
+                  "cleanup_id=%s attempts=%d"
+                  % (running[0]["id"], running[0]["attempts"]))
+        ws_hold = os.path.join(workdir, "jobs", jh, "ws")
+        rep.check(os.path.isdir(ws_hold),
+                  "清理卡住期间物理工作区仍然存在")
+
+        # 4.2 清理卡住时，剩余额度（4）足够的小作业照常领取并跑完
+        spec_fit = {
+            "stages": [
+                {"name": "fit", "workspace": 2, "grow": 0,
+                 "artifact": {"size": 1, "load": 32}, "sleep": 0.4},
+            ]
+        }
+        fit_log = open(os.path.join(logs, "fit-worker.log"), "w",
+                       encoding="utf-8")
+        fit_worker = start_worker(db, workdir, fit_log, worker_id="fit",
+                                  cleanup_ttl=2.0, cleanup_gate=gate)
+        procs.append(fit_worker)
+        jf = submit(base, "cleanup-fit", spec_fit)
+        fit_job = wait_status(base, jf, min(15.0, deadline_left()))
+        rep.check(fit_job["status"] == "succeeded",
+                  "清理卡住时，剩余额度足够的其他阶段照常领取并完成")
+        # 卡住的 6 + fit 作业待清理的 2：待清理占用继续累加且不超额
+        q_fit = http(base, "GET", "/quota")
+        rep.check(q_fit["used"] == 8 and q_fit["cleaning"] >= 6
+                  and q_fit["used"] <= q_fit["total"],
+                  "待清理占用累加但始终不超过总额度",
+                  "used=%d cleaning=%d total=%d"
+                  % (q_fit["used"], q_fit["cleaning"], q_fit["total"]))
+
+        # 4.3 强杀所有清理进程（SIGKILL，无优雅退出），记录卡住任务的旧 token
+        stuck_rows = db_query(
+            db, "SELECT * FROM cleanups WHERE status=?",
+            (dbmod.CLEANUP_RUNNING,))
+        old_tokens = {r["id"]: r["token"] for r in stuck_rows}
+        old_attempts = {r["id"]: r["attempts"] for r in stuck_rows}
+        rep.check(len(old_tokens) >= 1, "存在被强杀的在途清理任务",
+                  "running 任务数=%d" % len(old_tokens))
+        for w in (stuck_worker, fit_worker):
+            w.kill()
+            w.wait(timeout=5)
+            procs.remove(w)
+
+        # 4.4 用原数据库和原工作目录重启队列（服务器也一并重启），新进程接续清理
+        server.terminate()
+        server.wait(timeout=5)
+        procs.remove(server)
+        srv_log.close()
+        srv_log3 = open(os.path.join(logs, "server-cleanup-restart.log"),
+                        "w", encoding="utf-8")
+        server3 = start_server(db, port, 10, srv_log3)
+        procs.append(server3)
+        wait_http(base)
+        # 移除阻塞门：新进程的清理不会再被卡住
+        os.remove(gate)
+        rescue_log = open(os.path.join(logs, "cleanup-rescue.log"),
+                          "w", encoding="utf-8")
+        rescue_worker = start_worker(db, workdir, rescue_log,
+                                     worker_id="cleanup-rescue",
+                                     cleanup_ttl=2.0)
+        procs.append(rescue_worker)
+
+        # 4.5 所有清理最终完成，额度归还
+        wait_no_pending_cleanup(db, timeout=20.0)
+        q_final = http(base, "GET", "/quota")
+        rep.check(q_final["used"] == 0 and q_final["cleaning"] == 0,
+                  "重启队列后接续清理完成，额度全额归还",
+                  "used=%d cleaning=%d"
+                  % (q_final["used"], q_final["cleaning"]))
+        done_rows = db_query(db,
+                             "SELECT * FROM cleanups WHERE status=?",
+                             (dbmod.CLEANUP_DONE,))
+        rep.check(len(done_rows) >= 2,
+                  "两个作业的工作区都留下了 done 终态清理记录",
+                  "done 数=%d" % len(done_rows))
+        # 接续语义：被强杀的任务由别的进程完成，fencing/attempts 体现接过手
+        taken_over = [r for r in done_rows if r["id"] in old_tokens]
+        rep.check(all(r["worker_id"] != "stuck" and r["worker_id"] != "fit"
+                      and r["token"] != old_tokens[r["id"]]
+                      and r["attempts"] > old_attempts[r["id"]]
+                      for r in taken_over),
+                  "被强杀的清理由其他进程接续（新 token、fencing/attempts 递增）",
+                  "接续任务数=%d" % len(taken_over))
+        # 物理工作区确实已删除；artifacts 产物保留，历史结果仍可查
+        ws_gone = all(not os.path.isdir(os.path.join(workdir, "jobs",
+                                                     r["job_id"], "ws"))
+                      for r in done_rows)
+        rep.check(ws_gone, "物理工作区已被接续进程实际删除")
+        hist = http(base, "GET", "/jobs/%s" % jh)
+        rep.check(hist["status"] == "succeeded" and "final_result" in hist,
+                  "清理期间与清理完成后历史作业结果始终可查")
+        # 只归还一次：每个 cleanup 只有一个 done 行、无重复 finish 事件
+        finish_ev = db_query(
+            db,
+            "SELECT detail_json FROM events WHERE kind='cleanup_done'")
+        finish_ids = [json.loads(r["detail_json"])["cleanup_id"] for r in finish_ev]
+        rep.check(len(finish_ids) == len(set(finish_ids))
+                  and len(finish_ids) == len(done_rows),
+                  "每个清理任务恰好完成一次，额度只归还一次",
+                  "cleanup_done 事件=%d done 任务=%d"
+                  % (len(finish_ids), len(done_rows)))
+
+        # 4.6 被回收工作区的作业从已确认产物 reload 重装、跳过已确认阶段：
+        # 再制造一次扩容互等，验证 reload 接续后正常完成，且事件仍区分 reuse/reload
+        spec_big2 = {
+            "stages": [
+                {"name": "compile", "workspace": 3, "grow": 2,
+                 "artifact": {"size": 2, "load": 64}, "sleep": 0.4},
+                {"name": "link", "grow": 2,
+                 "artifact": {"size": 2, "load": 64}, "sleep": 0.4},
+            ]
+        }
+        jx = submit(base, "reload-x", spec_big2)
+        jy = submit(base, "reload-y", spec_big2)
+        for j in (jx, jy):
+            ended = wait_status(base, j, min(20.0, deadline_left()))
+            rep.check(ended["status"] == "succeeded",
+                      "互等回收后重装的作业 %s 正常完成" % j)
+        paths_x = event_paths(base, jx)
+        paths_y = event_paths(base, jy)
+        rep.check("reload" in paths_x + paths_y
+                  and "reuse" in paths_x + paths_y,
+                  "事件继续区分 reuse 与 reload 路径",
+                  "X=%s Y=%s" % (paths_x, paths_y))
+        expect_x = {j: expected_outputs(spec_big2, j) for j in (jx, jy)}
+        ok_x = all(
+            http(base, "GET", "/jobs/%s" % j)["final_result"][
+                "stages"][s]["result"]["output_hash"]
+            == expect_x[j][s]["output_hash"]
+            for j in (jx, jy) for s in range(2))
+        rep.check(ok_x, "重装路径的最终结果与确定性期望一致")
+        wait_no_pending_cleanup(db, timeout=10.0)
+        rep.check(http(base, "GET", "/quota")["used"] == 0,
+                  "本轮作业清理完成后额度再次全额归还")
+
+        # =================================================================
+        # 5. 队列服务器重启
+        # =================================================================
+        rep.section("5. 队列服务器重启后的持久化与续跑")
         # 先验证历史结果在重启前后都可查
         before = http(base, "GET", "/jobs/%s" % ja)
         spec_restart = {
@@ -379,12 +617,11 @@ def main() -> int:
                  "artifact": {"size": 1, "load": 40}, "sleep": 1.0},
             ]
         }
-        # 停掉服务器（工作进程不动，它们直接读写 SQLite）
-        server.terminate()
-        server.wait(timeout=5)
-        procs.remove(server)
-        srv_log.close()
-        # 重启同一个数据库文件
+        # 停掉服务器（工作进程不动，它们直接读写 SQLite），再用同一数据库重启
+        server3.terminate()
+        server3.wait(timeout=5)
+        procs.remove(server3)
+        srv_log3.close()
         srv_log2 = open(os.path.join(logs, "server-restart.log"), "w", encoding="utf-8")
         server2 = start_server(db, port, 10, srv_log2)
         procs.append(server2)

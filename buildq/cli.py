@@ -1,4 +1,4 @@
-"""命令行客户端：提交作业、查看进度、取结果、看运行记录与配额。
+"""命令行客户端：提交作业、查看进度、取结果、看运行记录与配额，以及注册 worker。
 
 示例
 ----
@@ -11,12 +11,14 @@
     python3 -m buildq.cli result <job_id>
     python3 -m buildq.cli events <job_id>
     python3 -m buildq.cli quota
+    python3 -m buildq.cli enroll-worker --worker-id w1 --cred-file ./homes/w1/cred.json
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -69,6 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("quota", help="查看工作区额度与归属")
     sub.add_parser("docs", help="查看接口说明")
 
+    p_enroll = sub.add_parser("enroll-worker",
+                              help="向网关注册一个 worker 并取得凭证（可选写入 0600 凭证文件）")
+    p_enroll.add_argument("--worker-id", required=True)
+    p_enroll.add_argument("--cred-file", default=None,
+                         help="把 {worker_id, secret} 写入该文件（权限 0600），供 worker --cred-file 使用")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "submit":
@@ -99,6 +107,19 @@ def main(argv: list[str] | None = None) -> int:
         _print(_request(args.base, "GET", "/quota"))
     elif args.cmd == "docs":
         _print(_request(args.base, "GET", "/"))
+    elif args.cmd == "enroll-worker":
+        info = _request(args.base, "POST", "/worker/enroll",
+                        {"worker_id": args.worker_id})
+        if args.cred_file:
+            cred_dir = os.path.dirname(os.path.abspath(args.cred_file))
+            os.makedirs(cred_dir, exist_ok=True)
+            fd = os.open(args.cred_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"worker_id": info["worker_id"],
+                            "secret": info["secret"]}, fh, indent=2)
+            os.chmod(args.cred_file, 0o600)
+            print("凭证已写入 %s（权限 0600）" % args.cred_file, file=sys.stderr)
+        _print(info)
     return 0
 
 

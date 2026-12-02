@@ -3,20 +3,28 @@
 设计要点
 ========
 
-* 单个 SQLite 文件即全部持久状态（WAL 模式 + 繁忙重试），HTTP 服务器是无状态的，
-  工作进程也直接读同一个库；因此服务器崩溃重启后，已确认的进度与结果原样保留。
+* 单个 SQLite 文件即全部持久状态（WAL 模式 + 繁忙重试）。HTTP 网关是唯一的
+  写入口与持有连接的进程：提交方接口与 ``buildq.gateway.WorkerAPI``（worker
+  访问边界）都经由本模块的 ``Scheduler`` 变更状态；worker 进程本身不打开数据库。
+  因此网关崩溃重启后，已确认的进度、结果与幂等记录原样保留。
 * 每个作业在 ``allocations`` 表里有一行，记录它当前占有的工作区额度（``held``）、
   这些额度是否已经装载成真实工作区（``loaded``），以及占有者的租约。
 * 阶段只有在**该作业拿到足额工作区额度**后才能开始；等待扩容时已经留用的额度
   仍然计入总额度（``SUM(held)`` 始终不超过可配置的总额度 ``workspace_quota``）。
 * 多个作业互相等待对方扩容时（等待图出现环），调度器选择一个受害作业，要求它
-  **交还**全部工作区（``held`` 归零），由其他作业先扩容；受害作业之后重新申请、
-  重新装载并从最近一个已确认阶段继续（reload 路径）。
+  **交还**全部工作区并撤销其租约（``held`` 归零），由其他作业先扩容；受害作业
+  之后重新申请、重新装载并从最近一个已确认阶段继续（reload 路径）。
 * 所有进度更新与配额归属变更都必须携带当前有效租约（token + fencing 序号）。
+  经访问边界的写操作还会校验租约未过期；reaper 按租约行精确回收，避免误删
+  同一作业的更新租约。
+* 领取/确认的幂等记录（``idempotency`` 表）与业务变更在同一事务提交，
+  重试同一 ``(worker_id, request_id)`` 返回首次响应且调度效果只发生一次。
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import sqlite3
@@ -46,6 +54,10 @@ PATH_RELOAD = "reload"  # 交还工作区后重新装载，接续已确认阶段
 
 DEFAULT_LEASE_TTL = 15.0  # 秒，工作进程每 TTL/3 心跳一次
 BUSY_TIMEOUT = 10.0
+
+
+class IdempotencyConflict(Exception):
+    """同一个 (worker, request_id) 被用于两个不同的请求体。"""
 
 
 # ---------------------------------------------------------------------------
@@ -126,8 +138,33 @@ CREATE TABLE IF NOT EXISTS events (
     detail_json TEXT
 );
 
+-- 经新访问边界（HTTP 网关）接入的 worker 身份凭证。
+-- worker_id 是可公开的进程名，secret 只在注册时返回一次；
+-- 仅凭 worker_id（知道“进程名”）无法冒充该 worker。
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id    TEXT PRIMARY KEY,
+    secret_hash  TEXT NOT NULL,              -- 注册密钥的 sha256
+    created_at   REAL NOT NULL,
+    last_seen_at REAL NOT NULL
+);
+
+-- 幂等请求记录：领取/确认等“成功但响应可能丢失”的请求按
+-- (worker_id, request_id) 去重；重试返回首次的响应，且调度效果只发生一次。
+-- 记录与状态变更在同一个事务里提交，网关重启后仍然有效。
+CREATE TABLE IF NOT EXISTS idempotency (
+    worker_id     TEXT NOT NULL,
+    request_id    TEXT NOT NULL,
+    kind          TEXT NOT NULL,             -- claim | complete | fail | ...
+    request_hash  TEXT NOT NULL,             -- 规范化请求体的 sha256
+    response_code INTEGER NOT NULL,
+    response_json TEXT NOT NULL,             -- 首次成功的完整响应
+    created_at    REAL NOT NULL,
+    PRIMARY KEY (worker_id, request_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_stages_job ON stages(job_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_job ON events(job_id, id);
+CREATE INDEX IF NOT EXISTS idx_idem_created ON idempotency(created_at);
 """
 
 
@@ -175,6 +212,72 @@ def log_event(
             json.dumps(detail, sort_keys=True) if detail is not None else None,
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# 幂等记录与租约校验（新访问边界使用）
+# ---------------------------------------------------------------------------
+
+def canonical_request_hash(payload: Any) -> str:
+    """对请求体做规范化哈希：同一份逻辑请求无论序列化细节如何都得到同一哈希。"""
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(body).hexdigest()
+
+
+def idempotency_get(conn: sqlite3.Connection, worker_id: str, request_id: str,
+                    request_hash: str) -> Optional[dict[str, Any]]:
+    """事务内查询幂等记录。
+
+    命中且请求体一致时返回首次响应 dict；从未见过返回 None；
+    同一 request_id 但请求体不同则抛 ``IdempotencyConflict``。
+    """
+    row = conn.execute(
+        "SELECT request_hash, response_json FROM idempotency"
+        " WHERE worker_id=? AND request_id=?",
+        (worker_id, request_id),
+    ).fetchone()
+    if row is None:
+        return None
+    if not hmac.compare_digest(row["request_hash"], request_hash):
+        raise IdempotencyConflict(
+            "request_id=%r 已被同一 worker 用于不同请求体" % request_id)
+    return json.loads(row["response_json"])
+
+
+def idempotency_put(conn: sqlite3.Connection, worker_id: str, request_id: str,
+                    kind: str, request_hash: str, response_code: int,
+                    response: dict[str, Any]) -> None:
+    """事务内写入首次成功响应（与业务状态变更同一事务提交）。"""
+    conn.execute(
+        "INSERT INTO idempotency(worker_id, request_id, kind, request_hash,"
+        " response_code, response_json, created_at)"
+        " VALUES(?,?,?,?,?,?,?)",
+        (worker_id, request_id, kind, request_hash, response_code,
+         json.dumps(response, sort_keys=True), time.time()),
+    )
+
+
+def validate_lease(conn: sqlite3.Connection, stage_id: str, token: str,
+                   fencing: Optional[int], worker_id: str, now: float,
+                   require_live: bool = True) -> tuple[Optional[sqlite3.Row], str]:
+    """校验租约能力凭证。
+
+    返回 ``(lease_row, status)``，status 为 ``ok`` / ``invalid``
+    （租约不存在或 token/fencing/worker 不匹配）/ ``expired``。
+    ``fencing=None`` 表示只持能力令牌（构件读取），跳过 fencing 比对；
+    ``require_live=False`` 时不检查过期。
+    """
+    lease = conn.execute(
+        "SELECT * FROM leases WHERE stage_id=?", (stage_id,)
+    ).fetchone()
+    if (lease is None or lease["token"] != token
+            or lease["worker_id"] != worker_id
+            or (fencing is not None and int(lease["fencing"]) != int(fencing))):
+        return None, "invalid"
+    if require_live and lease["expires_at"] <= now:
+        return lease, "expired"
+    return lease, "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -284,92 +387,134 @@ class Scheduler:
         """
         with self._lock:
             for _attempt in range(8):  # 死锁解除后重试若干轮
-                claim = self._claim_once(worker_id)
+                conn = self.conn
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    claim = self._claim_body(conn, worker_id)
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
                 if claim == "retry":
                     continue  # 本轮做了死锁解除，状态已变化，重新尝试
                 return claim  # dict=领取成功；None=当前没有可领取的工作
             return None
 
-    def _claim_once(self, worker_id: str) -> Any:
-        """返回值：dict=领取成功；None=没活干；"retry"=做了死锁解除，请重试。"""
-        conn = self.conn
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            now = time.time()
-            total_quota = get_quota(conn)
-            used = conn.execute("SELECT COALESCE(SUM(held),0) AS x FROM allocations").fetchone()["x"]
+    def claim_idempotent(self, worker_id: str, request_id: str,
+                         request_hash: str) -> tuple[dict[str, Any], bool]:
+        """经访问边界的幂等领取。
 
-            # 候选 = 存在“前置阶段全部成功”的 queued 阶段的作业。
-            # 排序：尚未开始的作业优先（让不同作业的小阶段能并行分发到多进程），
-            # 其后是运行中的作业——本 worker 已装载的优先（直接复用），再按 FIFO。
-            candidates = conn.execute(
-                """
-                SELECT j.id AS job_id, j.submitted_at, j.status AS job_status,
-                       a.held AS held, a.loaded AS loaded,
-                       a.owner_worker AS owner_worker,
-                       (SELECT MIN(s.seq) FROM stages s
-                          WHERE s.job_id=j.id AND s.status=?) AS next_seq
-                  FROM jobs j JOIN allocations a ON a.job_id=j.id
-                 WHERE j.status IN (?, ?)
-                   AND EXISTS (
-                       SELECT 1 FROM stages s
-                        WHERE s.job_id=j.id AND s.status=?
-                          AND s.seq = (
-                              SELECT COUNT(*) FROM stages p
-                               WHERE p.job_id=j.id AND p.status=?))
-                 ORDER BY (j.status=?) DESC,                -- queued(未开始) 优先并行
-                          (a.owner_worker=?) DESC,           -- 本 worker 已装载优先复用
-                          a.held DESC,
-                          j.priority DESC,
-                          j.submitted_at
-                """,
-                (STAGE_QUEUED, JOB_QUEUED, JOB_RUNNING, STAGE_QUEUED,
-                 STAGE_SUCCEEDED, JOB_QUEUED, worker_id),
-            ).fetchall()
+        同一 ``(worker_id, request_id)`` 的重试直接返回**首次的领取响应**
+        （含同一 token/stage_id），不再执行调度；幂等记录与领取租约在
+        同一个 ``BEGIN IMMEDIATE`` 事务内提交，所以响应丢失甚至网关重启后
+        重试都只能查到原结果，调度效果恰好一次。
 
-            for cand in candidates:
-                job_id = cand["job_id"]
-                stage_row = conn.execute(
-                    "SELECT * FROM stages WHERE job_id=? AND status=? ORDER BY seq LIMIT 1",
-                    (job_id, STAGE_QUEUED),
-                ).fetchone()
-                # 防御：跳过前置阶段尚未全部确认的阶段（只领取链头）
-                done_before = conn.execute(
-                    "SELECT COUNT(*) AS c FROM stages WHERE job_id=? AND seq<? AND status=?",
-                    (job_id, stage_row["seq"], STAGE_SUCCEEDED)).fetchone()["c"]
-                if done_before != stage_row["seq"]:
-                    continue
-                need = self._stage_need(conn, job_id, stage_row)
-                held = cand["held"]
-                free = total_quota - used
-
-                if held >= need:
-                    # 额度已足额：判断复用还是（重新）装载，然后发放租约
-                    grant = self._grant(conn, worker_id, job_id, stage_row,
-                                        need, held, now)
+        返回 ``(response, replayed)``，response 形如 ``{"claim": grant|None}``。
+        """
+        with self._lock:
+            conn = self.conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cached = idempotency_get(conn, worker_id, request_id, request_hash)
+                if cached is not None:
                     conn.commit()
-                    return grant
+                    return cached, True
 
-                if free >= need - held:
-                    # 全局空闲额度足够扩容：扩容到足额后发放
-                    new_held = need
-                    used += new_held - held
-                    self._grow_allocation(conn, job_id, held, new_held, worker_id, now)
-                    grant = self._grant(conn, worker_id, job_id, stage_row,
-                                        need, new_held, now)
-                    conn.commit()
-                    return grant
-                # 额度不足，继续看下一个候选（小阶段作业可能直接放得下 → 并行）
+                grant: Optional[dict[str, Any]] = None
+                for _attempt in range(8):  # 死锁解除后在同一事务内重试
+                    outcome = self._claim_body(conn, worker_id)
+                    if outcome == "retry":
+                        continue
+                    grant = outcome
+                    break
+                else:
+                    grant = None
 
-            # 所有候选都拿不到足额额度 —— 检查是否构成扩容互等死锁
-            busted = self._maybe_bust_deadlock(conn, candidates, total_quota, now)
-            conn.commit()
-            if busted:
-                return "retry"  # 状态已变化，外层重试
-            return None
-        except Exception:
-            conn.rollback()
-            raise
+                response = {"claim": grant}
+                idempotency_put(conn, worker_id, request_id, "claim",
+                                request_hash, 200, response)
+                conn.commit()
+                return response, False
+            except IdempotencyConflict:
+                conn.rollback()
+                raise
+            except Exception:
+                conn.rollback()
+                raise
+
+    def _claim_body(self, conn: sqlite3.Connection, worker_id: str) -> Any:
+        """在调用方已开启的 ``BEGIN IMMEDIATE`` 事务内执行一轮领取判定。
+
+        返回值：dict=领取成功；None=没活干；"retry"=做了死锁解除，请重试。
+        本方法不提交/回滚事务，由调用方决定事务边界。
+        """
+        now = time.time()
+        total_quota = get_quota(conn)
+        used = conn.execute("SELECT COALESCE(SUM(held),0) AS x FROM allocations").fetchone()["x"]
+
+        # 候选 = 存在“前置阶段全部成功”的 queued 阶段的作业。
+        # 排序：尚未开始的作业优先（让不同作业的小阶段能并行分发到多进程），
+        # 其后是运行中的作业——本 worker 已装载的优先（直接复用），再按 FIFO。
+        candidates = conn.execute(
+            """
+            SELECT j.id AS job_id, j.submitted_at, j.status AS job_status,
+                   a.held AS held, a.loaded AS loaded,
+                   a.owner_worker AS owner_worker,
+                   (SELECT MIN(s.seq) FROM stages s
+                      WHERE s.job_id=j.id AND s.status=?) AS next_seq
+              FROM jobs j JOIN allocations a ON a.job_id=j.id
+             WHERE j.status IN (?, ?)
+               AND EXISTS (
+                   SELECT 1 FROM stages s
+                    WHERE s.job_id=j.id AND s.status=?
+                      AND s.seq = (
+                          SELECT COUNT(*) FROM stages p
+                           WHERE p.job_id=j.id AND p.status=?))
+             ORDER BY (j.status=?) DESC,                -- queued(未开始) 优先并行
+                      (a.owner_worker=?) DESC,           -- 本 worker 已装载优先复用
+                      a.held DESC,
+                      j.priority DESC,
+                      j.submitted_at
+            """,
+            (STAGE_QUEUED, JOB_QUEUED, JOB_RUNNING, STAGE_QUEUED,
+             STAGE_SUCCEEDED, JOB_QUEUED, worker_id),
+        ).fetchall()
+
+        for cand in candidates:
+            job_id = cand["job_id"]
+            stage_row = conn.execute(
+                "SELECT * FROM stages WHERE job_id=? AND status=? ORDER BY seq LIMIT 1",
+                (job_id, STAGE_QUEUED),
+            ).fetchone()
+            # 防御：跳过前置阶段尚未全部确认的阶段（只领取链头）
+            done_before = conn.execute(
+                "SELECT COUNT(*) AS c FROM stages WHERE job_id=? AND seq<? AND status=?",
+                (job_id, stage_row["seq"], STAGE_SUCCEEDED)).fetchone()["c"]
+            if done_before != stage_row["seq"]:
+                continue
+            need = self._stage_need(conn, job_id, stage_row)
+            held = cand["held"]
+            free = total_quota - used
+
+            if held >= need:
+                # 额度已足额：判断复用还是（重新）装载，然后发放租约
+                return self._grant(conn, worker_id, job_id, stage_row,
+                                   need, held, now)
+
+            if free >= need - held:
+                # 全局空闲额度足够扩容：扩容到足额后发放
+                new_held = need
+                used += new_held - held
+                self._grow_allocation(conn, job_id, held, new_held, worker_id, now)
+                return self._grant(conn, worker_id, job_id, stage_row,
+                                   need, new_held, now)
+            # 额度不足，继续看下一个候选（小阶段作业可能直接放得下 → 并行）
+
+        # 所有候选都拿不到足额额度 —— 检查是否构成扩容互等死锁
+        busted = self._maybe_bust_deadlock(conn, candidates, total_quota, now)
+        if busted:
+            return "retry"  # 状态已变化，外层重试
+        return None
 
     def _stage_need(self, conn: sqlite3.Connection, job_id: str,
                     stage_row: sqlite3.Row) -> int:
@@ -456,6 +601,15 @@ class Scheduler:
         log_event(conn, "stage_claimed", job_id=job_id, stage_id=stage_row["id"],
                   worker_id=worker_id, path=path,
                   detail={"seq": seq, "need": need, "held": held})
+        # 边界 worker 不再直接读库：把接续所需的上一阶段已确认结果随领取响应下发。
+        prev_result = None
+        if seq > 0:
+            prev_row = conn.execute(
+                "SELECT result_json FROM stages WHERE job_id=? AND seq=?",
+                (job_id, seq - 1),
+            ).fetchone()
+            if prev_row is not None and prev_row["result_json"]:
+                prev_result = json.loads(prev_row["result_json"])
         return {
             "job_id": job_id,
             "stage_id": stage_row["id"],
@@ -467,6 +621,8 @@ class Scheduler:
             "path": path,
             "need": need,
             "expires_at": expires,
+            "lease_ttl": self.lease_ttl,
+            "prev_result": prev_result,
         }
 
     def _maybe_bust_deadlock(self, conn, candidates, total_quota, now) -> bool:
@@ -508,8 +664,16 @@ class Scheduler:
             " owner_fencing=NULL, updated_at=? WHERE job_id=?",
             (now, victim["job_id"]),
         )
+        # 同时撤销受害者作业的存续租约（候选作业的链头都是 queued，其租约
+        # 只可能是绑定在已完成阶段上的“间隙归属”）。否则旧持有者的过期间隙
+        # 租约可能在他进程接手后被 reaper 按作业误删新租约。
+        revoked = conn.execute(
+            "SELECT COUNT(*) AS c FROM leases WHERE job_id=?",
+            (victim["job_id"],)).fetchone()["c"]
+        conn.execute("DELETE FROM leases WHERE job_id=?", (victim["job_id"],))
         log_event(conn, "quota_reclaimed", job_id=victim["job_id"],
-                  detail={"reason": "deadlock_bust", "released": victim["held"]})
+                  detail={"reason": "deadlock_bust", "released": victim["held"],
+                          "leases_revoked": revoked})
         return True
 
     # -- 装载完成登记（worker 建好工作区后调用） ----------------------------
@@ -586,70 +750,105 @@ class Scheduler:
             conn = self.conn
             conn.execute("BEGIN IMMEDIATE")
             try:
-                lease = conn.execute(
-                    "SELECT * FROM leases WHERE stage_id=?", (stage_id,)
-                ).fetchone()
-                if (lease is None or lease["token"] != token
-                        or lease["fencing"] != fencing
-                        or lease["worker_id"] != worker_id):
-                    conn.rollback()
-                    return False
-                stage = conn.execute("SELECT * FROM stages WHERE id=?",
-                                     (stage_id,)).fetchone()
-                if stage["status"] != STAGE_RUNNING:
-                    conn.rollback()
-                    return False
-                now = time.time()
-                conn.execute(
-                    "UPDATE stages SET status=?, result_json=?, finished_at=? WHERE id=?",
-                    (STAGE_SUCCEEDED, json.dumps(result, sort_keys=True), now, stage_id),
-                )
-                # 租约不删除：它代表该进程对作业工作区的持续归属（下一阶段复用），
-                # 仅标记为 completed；真正删除发生在作业收尾或被回收/接管时。
-                conn.execute(
-                    "UPDATE leases SET expires_at=? WHERE stage_id=?",
-                    (now + self.lease_ttl, stage_id),
-                )
-                log_event(conn, "stage_succeeded", job_id=job_id, stage_id=stage_id,
-                          worker_id=worker_id, path=lease["path"],
-                          detail={"seq": stage["seq"], "next_need": result.get("next_need")})
-
-                remaining = conn.execute(
-                    "SELECT COUNT(*) AS c FROM stages WHERE job_id=? AND status=?",
-                    (job_id, STAGE_QUEUED)).fetchone()["c"]
-                if remaining == 0:
-                    # 最后阶段：汇总所有已确认阶段结果为最终结果
-                    rows = conn.execute(
-                        "SELECT seq, name, result_json FROM stages WHERE job_id=? ORDER BY seq",
-                        (job_id,)).fetchall()
-                    final = {
-                        "job_id": job_id,
-                        "status": JOB_SUCCEEDED,
-                        "stages": [
-                            {"seq": r["seq"], "name": r["name"],
-                             "result": json.loads(r["result_json"])}
-                            for r in rows
-                        ],
-                    }
-                    conn.execute(
-                        "UPDATE jobs SET status=?, finished_at=?, final_result_json=?"
-                        " WHERE id=?",
-                        (JOB_SUCCEEDED, now, json.dumps(final, sort_keys=True), job_id),
-                    )
-                    # 工作区全部归还总额度，租约随之结束
-                    conn.execute("DELETE FROM leases WHERE job_id=?", (job_id,))
-                    conn.execute(
-                        "UPDATE allocations SET held=0, loaded=0, owner_worker=NULL,"
-                        " owner_token=NULL, owner_fencing=NULL, updated_at=? WHERE job_id=?",
-                        (now, job_id),
-                    )
-                    log_event(conn, "job_succeeded", job_id=job_id,
-                              worker_id=worker_id, detail={"stages": len(rows)})
+                outcome = self.complete_in_tx(
+                    conn, job_id, stage_id, token, fencing, result, worker_id,
+                    time.time(), check_expiry=False)
                 conn.commit()
-                return True
+                return outcome == "ok"
             except Exception:
                 conn.rollback()
                 raise
+
+    def complete_in_tx(self, conn: sqlite3.Connection, job_id: str,
+                       stage_id: str, token: str, fencing: int,
+                       result: dict[str, Any], worker_id: str, now: float,
+                       check_expiry: bool = False) -> str:
+        """在调用方已开启的事务内确认阶段。返回 ok / invalid / expired。
+
+        访问边界（HTTP 网关）在自己的幂等事务里调用本方法，保证幂等记录与
+        阶段确认原子提交；``check_expiry=True`` 时租约过期也拒绝写入。
+        """
+        lease = conn.execute(
+            "SELECT * FROM leases WHERE stage_id=?", (stage_id,)
+        ).fetchone()
+        if (lease is None or lease["token"] != token
+                or lease["fencing"] != fencing
+                or lease["worker_id"] != worker_id):
+            return "invalid"
+        if check_expiry and lease["expires_at"] <= now:
+            return "expired"
+        stage = conn.execute("SELECT * FROM stages WHERE id=?",
+                             (stage_id,)).fetchone()
+        if stage is None or stage["status"] != STAGE_RUNNING:
+            return "invalid"
+        conn.execute(
+            "UPDATE stages SET status=?, result_json=?, finished_at=? WHERE id=?",
+            (STAGE_SUCCEEDED, json.dumps(result, sort_keys=True), now, stage_id),
+        )
+        # 租约不删除：它代表该进程对作业工作区的持续归属（下一阶段复用），
+        # 仅延长有效期；真正删除发生在作业收尾或被回收/接管时。
+        conn.execute(
+            "UPDATE leases SET expires_at=? WHERE stage_id=?",
+            (now + self.lease_ttl, stage_id),
+        )
+        log_event(conn, "stage_succeeded", job_id=job_id, stage_id=stage_id,
+                  worker_id=worker_id, path=lease["path"],
+                  detail={"seq": stage["seq"], "next_need": result.get("next_need")})
+
+        remaining = conn.execute(
+            "SELECT COUNT(*) AS c FROM stages WHERE job_id=? AND status=?",
+            (job_id, STAGE_QUEUED)).fetchone()["c"]
+        if remaining == 0:
+            # 最后阶段：汇总所有已确认阶段结果为最终结果
+            rows = conn.execute(
+                "SELECT seq, name, result_json FROM stages WHERE job_id=? ORDER BY seq",
+                (job_id,)).fetchall()
+            final = {
+                "job_id": job_id,
+                "status": JOB_SUCCEEDED,
+                "stages": [
+                    {"seq": r["seq"], "name": r["name"],
+                     "result": json.loads(r["result_json"])}
+                    for r in rows
+                ],
+            }
+            conn.execute(
+                "UPDATE jobs SET status=?, finished_at=?, final_result_json=?"
+                " WHERE id=?",
+                (JOB_SUCCEEDED, now, json.dumps(final, sort_keys=True), job_id),
+            )
+            # 工作区全部归还总额度，租约随之结束
+            conn.execute("DELETE FROM leases WHERE job_id=?", (job_id,))
+            conn.execute(
+                "UPDATE allocations SET held=0, loaded=0, owner_worker=NULL,"
+                " owner_token=NULL, owner_fencing=NULL, updated_at=? WHERE job_id=?",
+                (now, job_id),
+            )
+            log_event(conn, "job_succeeded", job_id=job_id,
+                      worker_id=worker_id, detail={"stages": len(rows)})
+        return "ok"
+
+    def report_loaded_in_tx(self, conn: sqlite3.Connection, job_id: str,
+                            stage_id: str, token: str, fencing: int,
+                            worker_id: str, loaded_amount: int,
+                            now: float) -> str:
+        """事务内登记工作区已装载；完整校验租约（含过期）。返回 ok/invalid/expired。"""
+        lease, status = validate_lease(conn, stage_id, token, fencing,
+                                        worker_id, now, require_live=True)
+        if status != "ok":
+            return status
+        row = conn.execute(
+            "SELECT a.* FROM allocations a WHERE a.job_id=?", (job_id,)
+        ).fetchone()
+        if not row or row["owner_token"] != token:
+            return "invalid"
+        conn.execute(
+            "UPDATE allocations SET loaded=?, updated_at=? WHERE job_id=?",
+            (loaded_amount, now, job_id),
+        )
+        log_event(conn, "workspace_loaded", job_id=job_id,
+                  worker_id=worker_id, detail={"loaded": loaded_amount})
+        return "ok"
 
     def fail_stage(self, job_id: str, stage_id: str, token: str, fencing: int,
                    error: str, worker_id: str) -> bool:
@@ -657,46 +856,62 @@ class Scheduler:
             conn = self.conn
             conn.execute("BEGIN IMMEDIATE")
             try:
-                lease = conn.execute(
-                    "SELECT * FROM leases WHERE stage_id=?", (stage_id,)
-                ).fetchone()
-                if (lease is None or lease["token"] != token
-                        or lease["fencing"] != fencing
-                        or lease["worker_id"] != worker_id):
-                    conn.rollback()
-                    return False
-                now = time.time()
-                conn.execute(
-                    "UPDATE stages SET status=?, finished_at=? WHERE id=?",
-                    (STAGE_FAILED, now, stage_id),
-                )
-                conn.execute("DELETE FROM leases WHERE job_id=?", (job_id,))
-                conn.execute(
-                    "UPDATE jobs SET status=?, finished_at=?, final_result_json=? WHERE id=?",
-                    (JOB_FAILED, now,
-                     json.dumps({"status": JOB_FAILED, "error": error}, sort_keys=True),
-                     job_id),
-                )
-                conn.execute(
-                    "UPDATE allocations SET held=0, loaded=0, owner_worker=NULL,"
-                    " owner_token=NULL, owner_fencing=NULL, updated_at=? WHERE job_id=?",
-                    (now, job_id),
-                )
-                log_event(conn, "job_failed", job_id=job_id, stage_id=stage_id,
-                          worker_id=worker_id, detail={"error": error})
+                outcome = self.fail_in_tx(
+                    conn, job_id, stage_id, token, fencing, error, worker_id,
+                    time.time(), check_expiry=False)
                 conn.commit()
-                return True
+                return outcome == "ok"
             except Exception:
                 conn.rollback()
                 raise
 
+    def fail_in_tx(self, conn: sqlite3.Connection, job_id: str,
+                   stage_id: str, token: str, fencing: int, error: str,
+                   worker_id: str, now: float,
+                   check_expiry: bool = False) -> str:
+        """事务内把阶段/作业置失败。返回 ok / invalid / expired。"""
+        lease = conn.execute(
+            "SELECT * FROM leases WHERE stage_id=?", (stage_id,)
+        ).fetchone()
+        if (lease is None or lease["token"] != token
+                or lease["fencing"] != fencing
+                or lease["worker_id"] != worker_id):
+            return "invalid"
+        if check_expiry and lease["expires_at"] <= now:
+            return "expired"
+        conn.execute(
+            "UPDATE stages SET status=?, finished_at=? WHERE id=?",
+            (STAGE_FAILED, now, stage_id),
+        )
+        conn.execute("DELETE FROM leases WHERE job_id=?", (job_id,))
+        conn.execute(
+            "UPDATE jobs SET status=?, finished_at=?, final_result_json=? WHERE id=?",
+            (JOB_FAILED, now,
+             json.dumps({"status": JOB_FAILED, "error": error}, sort_keys=True),
+             job_id),
+        )
+        conn.execute(
+            "UPDATE allocations SET held=0, loaded=0, owner_worker=NULL,"
+            " owner_token=NULL, owner_fencing=NULL, updated_at=? WHERE job_id=?",
+            (now, job_id),
+        )
+        log_event(conn, "job_failed", job_id=job_id, stage_id=stage_id,
+                  worker_id=worker_id, detail={"error": error})
+        return "ok"
+
     # -- 故障接管 -----------------------------------------------------------
 
     def reap_expired_leases(self) -> int:
-        """把过期租约对应的 running 阶段重新置回 queued，等待其他进程接手。
+        """把过期租约回收，等待其他进程接手。
 
         已确认的阶段结果保留不动，接手方从最近确认点继续（reload 路径）。
         返回被回收的租约数。
+
+        回收必须**按租约精确进行**：一个作业可能同时存在一条绑定在已完成
+        阶段上的过期“间隙租约”和一条刚发放给下一 running 阶段的新租约
+        （例如死锁交还与他进程接手交错）；此时只能删除过期的那一条，
+        绝不能按 job 清空全部租约，否则会把新持有者的有效租约误删、
+        让 running 阶段成为无人能接的孤儿。
         """
         with self._lock:
             conn = self.conn
@@ -713,24 +928,35 @@ class Scheduler:
                 ).fetchall()
                 n = 0
                 for lease in expired:
+                    job_id = lease["job_id"]
                     # 若租约绑定的阶段仍在运行，重新排队等待接手
                     conn.execute(
                         "UPDATE stages SET status=? WHERE id=? AND status=?",
                         (STAGE_QUEUED, lease["stage_id"], STAGE_RUNNING),
                     )
-                    conn.execute("DELETE FROM leases WHERE job_id=?",
-                                 (lease["job_id"],))
-                    # 配额归属清空但**保留 held**：等待扩容时留用的额度仍计入总额，
-                    # 接手进程重新装载（reload）后继续使用同一额度。
-                    conn.execute(
-                        "UPDATE allocations SET loaded=0, owner_worker=NULL,"
-                        " owner_token=NULL, owner_fencing=NULL, updated_at=? WHERE job_id=?",
-                        (now, lease["job_id"]),
-                    )
-                    log_event(conn, "lease_expired", job_id=lease["job_id"],
+                    # 只删除这一条过期租约（stage_id 是主键），不波及同作业的新租约
+                    conn.execute("DELETE FROM leases WHERE stage_id=?",
+                                 (lease["stage_id"],))
+                    # 仅当这条过期租约仍是配额归属者时才清空归属痕迹；
+                    # 若 allocations.owner_token 已属于更新的租约（他进程已接手），
+                    # 保留新归属不动。held 始终保留：留用额度继续计入总额，
+                    # 接手进程重新装载（reload）后沿用同一额度。
+                    alloc = conn.execute(
+                        "SELECT owner_token FROM allocations WHERE job_id=?",
+                        (job_id,)).fetchone()
+                    if alloc is not None and alloc["owner_token"] == lease["token"]:
+                        conn.execute(
+                            "UPDATE allocations SET loaded=0, owner_worker=NULL,"
+                            " owner_token=NULL, owner_fencing=NULL, updated_at=?"
+                            " WHERE job_id=?",
+                            (now, job_id),
+                        )
+                    log_event(conn, "lease_expired", job_id=job_id,
                               stage_id=lease["stage_id"],
+                              worker_id=lease["worker_id"],
                               detail={"old_worker": lease["worker_id"],
-                                      "fencing": lease["fencing"]})
+                                      "fencing": lease["fencing"],
+                                      "stage_still_running": True})
                     n += 1
                 conn.commit()
                 return n
